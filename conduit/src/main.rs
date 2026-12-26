@@ -3,10 +3,10 @@ use std::{future::Future, io, net::SocketAddr, sync::atomic, time::Duration};
 use axum::{
     Router,
     body::Body,
-    extract::{FromRequestParts, MatchedPath},
+    extract::{DefaultBodyLimit, FromRequestParts, MatchedPath},
     middleware::map_response,
     response::{IntoResponse, Response},
-    routing::{MethodFilter, any, get, on},
+    routing::{MethodFilter, any, delete, get, on, patch, post},
 };
 use axum_server::{Handle as ServerHandle, bind, bind_rustls, tls_rustls::RustlsConfig};
 use conduit::api::{client_server, ruma_wrapper::axum::SupportedAuthScheme, server_server};
@@ -45,7 +45,7 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-static SUB_TABLES: [&str; 3] = ["well_known", "tls", "media"]; // Not doing `proxy` cause setting that with env vars would be a pain
+static SUB_TABLES: [&str; 4] = ["well_known", "tls", "media", "ai"]; // Not doing `proxy` cause setting that with env vars would be a pain
 
 // Yeah, I know it's terrible, but since it seems the container users dont want syntax like A[B][C]="...",
 // this is what we have to deal with. Also see: https://github.com/SergioBenitez/Figment/issues/12#issuecomment-801449465
@@ -256,6 +256,7 @@ async fn run_server() -> io::Result<()> {
                     Method::GET,
                     Method::POST,
                     Method::PUT,
+                    Method::PATCH,
                     Method::DELETE,
                     Method::OPTIONS,
                 ])
@@ -417,6 +418,11 @@ fn routes(config: &Config) -> Router {
         .ruma_route(client_server::search_users_route)
         .ruma_route(client_server::get_member_events_route)
         .ruma_route(client_server::get_protocols_route)
+        .ruma_route(client_server::get_protocol_route)
+        .ruma_route(client_server::get_location_for_protocol_route)
+        .ruma_route(client_server::get_location_for_room_alias_route)
+        .ruma_route(client_server::get_user_for_protocol_route)
+        .ruma_route(client_server::get_user_for_user_id_route)
         .ruma_route(client_server::send_message_event_route)
         .ruma_route(client_server::send_state_event_for_key_route)
         .ruma_route(client_server::get_state_events_route)
@@ -488,6 +494,71 @@ fn routes(config: &Config) -> Router {
         .route(
             "/_matrix/client/v3/rooms/{room_id}/initialSync",
             get(initial_sync),
+        )
+        // NeBoer AI 扩展：AI 翻译 / AI OCR（鉴权 guard 先于 body 解析，body 限制按路由单独设置）
+        .route(
+            "/_matrix/client/unstable/im.neboer.ai/translate",
+            post(client_server::ai_translate_route)
+                .layer(DefaultBodyLimit::max(client_server::AI_TRANSLATE_BODY_LIMIT))
+                .route_layer(axum::middleware::from_fn(client_server::ai_translate_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.ai/ocr",
+            post(client_server::ai_ocr_route)
+                .layer(DefaultBodyLimit::max(client_server::ai_ocr_body_limit(
+                    config.ai.max_image_bytes,
+                )))
+                .route_layer(axum::middleware::from_fn(client_server::ai_ocr_guard)),
+        )
+        // NeBoer Bot 管理 API：仅管理员可访问，鉴权 guard 先于 body 解析，写请求单独限制 body 大小
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots",
+            get(client_server::bot_admin_list_route)
+                .merge(
+                    post(client_server::bot_admin_create_route)
+                        .layer(DefaultBodyLimit::max(client_server::BOT_ADMIN_BODY_LIMIT)),
+                )
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}",
+            get(client_server::bot_admin_get_route)
+                .merge(
+                    patch(client_server::bot_admin_patch_route)
+                        .layer(DefaultBodyLimit::max(client_server::BOT_ADMIN_BODY_LIMIT)),
+                )
+                .merge(delete(client_server::bot_admin_delete_route))
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/rotate-key",
+            post(client_server::bot_admin_rotate_key_route)
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/invites",
+            get(client_server::bot_admin_list_invites_route)
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/invites/{room_id}/accept",
+            post(client_server::bot_admin_accept_invite_route)
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/invites/{room_id}/reject",
+            post(client_server::bot_admin_reject_invite_route)
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        // NeBoer OneBot V12 正向 WebSocket 网关与短期签名文件下载端点
+        // （握手鉴权在 upgrade 前完成，不与 Matrix 用户 token 混用）
+        .route(
+            "/_neboer/onebot/v12/ws",
+            get(client_server::onebot_ws_route),
+        )
+        .route(
+            "/_neboer/onebot/v12/file/{token}",
+            get(client_server::onebot_file_download_route),
         )
         .route("/", get(it_works))
         .fallback(not_found);
@@ -564,6 +635,12 @@ async fn shutdown_signal(handle: ServerHandle) {
 
     warn!("Received {}, shutting down...", sig);
     handle.graceful_shutdown(Some(Duration::from_secs(30)));
+
+    // 主动通知 OneBot 网关关闭全部 WebSocket 连接。
+    let disconnected = services().onebot.disconnect_all();
+    if disconnected > 0 {
+        info!("Closed {disconnected} OneBot WebSocket connection(s) during shutdown");
+    }
 
     services().globals.shutdown().await;
 

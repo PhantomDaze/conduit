@@ -2,6 +2,7 @@ use crate::{Error, Result, Ruma, service::rooms::timeline::PduCount, services};
 use ruma::{
     MilliSecondsSinceUnixEpoch,
     api::{
+        appservice::event::push_events::v1::EphemeralData,
         client::{read_marker::set_read_marker, receipt::create_receipt},
         error::ErrorKind,
     },
@@ -62,6 +63,7 @@ pub async fn set_read_marker_route(
             }
             PduCount::Normal(c) => c,
         };
+        // 私密已读回执（private read receipt）本阶段不推送给 appservice。
         services()
             .rooms
             .edus
@@ -85,14 +87,23 @@ pub async fn set_read_marker_route(
         let mut receipt_content = BTreeMap::new();
         receipt_content.insert(event.to_owned(), receipts);
 
+        let receipt_event = ruma::events::receipt::ReceiptEvent {
+            content: ruma::events::receipt::ReceiptEventContent(receipt_content),
+            room_id: body.room_id.clone(),
+        };
+        let serialized =
+            serde_json::to_vec(&EphemeralData::Receipt(receipt_event.clone()))
+                .expect("receipt event can be serialized");
         services().rooms.edus.read_receipt.readreceipt_update(
             sender_user,
             &body.room_id,
-            ruma::events::receipt::ReceiptEvent {
-                content: ruma::events::receipt::ReceiptEventContent(receipt_content),
-                room_id: body.room_id.clone(),
-            },
+            receipt_event,
         )?;
+        // 公开已读回执实时转发给感兴趣的 appservice。
+        services()
+            .sending
+            .send_ephemeral_to_appservices(&body.room_id, Some(sender_user), serialized)
+            .await?;
     }
 
     Ok(set_read_marker::v3::Response {})
@@ -145,14 +156,23 @@ pub async fn create_receipt_route(
             let mut receipt_content = BTreeMap::new();
             receipt_content.insert(body.event_id.to_owned(), receipts);
 
+            let receipt_event = ruma::events::receipt::ReceiptEvent {
+                content: ruma::events::receipt::ReceiptEventContent(receipt_content),
+                room_id: body.room_id.clone(),
+            };
+            let serialized =
+                serde_json::to_vec(&EphemeralData::Receipt(receipt_event.clone()))
+                    .expect("receipt event can be serialized");
             services().rooms.edus.read_receipt.readreceipt_update(
                 sender_user,
                 &body.room_id,
-                ruma::events::receipt::ReceiptEvent {
-                    content: ruma::events::receipt::ReceiptEventContent(receipt_content),
-                    room_id: body.room_id.clone(),
-                },
+                receipt_event,
             )?;
+            // 公开已读回执实时转发给感兴趣的 appservice。
+            services()
+                .sending
+                .send_ephemeral_to_appservices(&body.room_id, Some(sender_user), serialized)
+                .await?;
         }
         create_receipt::v3::ReceiptType::ReadPrivate => {
             let count = services()
@@ -172,6 +192,7 @@ pub async fn create_receipt_route(
                 }
                 PduCount::Normal(c) => c,
             };
+            // 私密已读回执（ReadPrivate）本阶段不推送给 appservice。
             services().rooms.edus.read_receipt.private_read_set(
                 &body.room_id,
                 sender_user,

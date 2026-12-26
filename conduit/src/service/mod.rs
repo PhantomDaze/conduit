@@ -11,10 +11,13 @@ use tokio::sync::RwLock;
 
 pub mod account_data;
 pub mod admin;
+pub mod ai;
 pub mod appservice;
+pub mod bots;
 pub mod globals;
 pub mod key_backups;
 pub mod media;
+pub mod onebot;
 pub mod pdu;
 pub mod pusher;
 pub mod rate_limiting;
@@ -26,6 +29,8 @@ pub mod users;
 
 pub struct Services {
     pub appservice: appservice::Service,
+    pub bots: bots::Service,
+    pub onebot: onebot::Service,
     pub pusher: pusher::Service,
     pub rooms: rooms::Service,
     pub transaction_ids: transaction_ids::Service,
@@ -43,6 +48,7 @@ pub struct Services {
 impl Services {
     pub fn build<
         D: appservice::Data
+            + bots::Data
             + pusher::Data
             + rooms::Data
             + transaction_ids::Data
@@ -58,8 +64,21 @@ impl Services {
         db: &'static D,
         config: Config,
     ) -> Result<Self> {
+        // OneBot 网关先创建，再把断连回调注入 bots 服务：
+        // delete-bot / rotate-bot-key / disable 时自动断开该 bot 的现有 WS 连接。
+        let onebot = onebot::Service::build();
+        let bots = bots::Service::build(db)?;
+        {
+            let registry = Arc::clone(&onebot.registry);
+            bots.set_disconnect_hook(Arc::new(move |app_id: &str| {
+                registry.disconnect_bot(app_id);
+            }));
+        }
+
         Ok(Self {
             appservice: appservice::Service::build(db)?,
+            bots,
+            onebot,
             pusher: pusher::Service { db },
             rooms: rooms::Service {
                 alias: rooms::alias::Service { db },

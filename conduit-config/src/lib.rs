@@ -20,10 +20,12 @@ use serde::{
 };
 use url::Url;
 
+pub mod ai;
 pub mod error;
 mod proxy;
 pub mod rate_limiting;
 
+pub use self::ai::*;
 use self::{proxy::ProxyConfig, rate_limiting::Config as RateLimitingConfig};
 
 const SHA256_HEX_LENGTH: u8 = 64;
@@ -106,6 +108,9 @@ pub struct IncompleteConfig {
     pub ignored_keys: Vec<VerifyKey>,
 
     #[serde(default)]
+    pub ai: IncompleteAiConfig,
+
+    #[serde(default)]
     pub media: IncompleteMediaConfig,
 
     #[serde(default)]
@@ -160,6 +165,8 @@ pub struct Config {
         BTreeMap<OwnedKeyId<SigningKeyAlgorithm, ServerSigningKeyVersion>, OldVerifyKey>,
     pub ignored_keys: Vec<Base64>,
 
+    pub ai: AiConfig,
+
     pub media: MediaConfig,
 
     pub rate_limiting: RateLimitingConfig,
@@ -212,6 +219,7 @@ impl TryFrom<IncompleteConfig> for Config {
             turn_secret,
             turn_ttl,
             turn,
+            ai,
             media,
             rate_limiting,
             emergency_password,
@@ -257,6 +265,8 @@ impl TryFrom<IncompleteConfig> for Config {
             client: well_known_client,
             server: well_known_server,
         };
+
+        let ai = AiConfig::from(ai);
 
         let media = MediaConfig {
             backend: match media.backend {
@@ -320,6 +330,7 @@ impl TryFrom<IncompleteConfig> for Config {
             log,
             ip_address_detection,
             turn,
+            ai,
             media,
             rate_limiting,
             emergency_password,
@@ -847,6 +858,7 @@ impl std::fmt::Display for Config {
             }),
             ("Well-known server name", self.well_known.server.as_str()),
             ("Well-known client URL", &self.well_known.client),
+            ("AI", &self.ai.to_string()),
         ];
 
         let mut msg: String = "Active config values:\n\n".to_owned();

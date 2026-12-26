@@ -1,5 +1,9 @@
 use crate::{Error, Result, Ruma, services, utils};
-use ruma::api::{client::typing::create_typing_event, error::ErrorKind};
+use ruma::api::{
+    appservice::event::push_events::v1::EphemeralData,
+    client::typing::create_typing_event,
+    error::ErrorKind,
+};
 
 /// # `PUT /_matrix/client/r0/rooms/{roomId}/typing/{userId}`
 ///
@@ -41,6 +45,23 @@ pub async fn create_typing_event_route(
             .typing_remove(sender_user, &body.room_id)
             .await?;
     }
+
+    // 将最新的 typing 状态实时转发给感兴趣的 appservice。
+    let typing = services()
+        .rooms
+        .edus
+        .typing
+        .typings_all(&body.room_id)
+        .await?;
+    let ephemeral = EphemeralData::Typing(ruma::events::typing::TypingEvent {
+        content: typing.content,
+        room_id: body.room_id.clone(),
+    });
+    let serialized = serde_json::to_vec(&ephemeral).expect("typing event can be serialized");
+    services()
+        .sending
+        .send_ephemeral_to_appservices(&body.room_id, Some(sender_user), serialized)
+        .await?;
 
     Ok(create_typing_event::v3::Response {})
 }

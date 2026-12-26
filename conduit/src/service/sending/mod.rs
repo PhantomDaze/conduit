@@ -1,11 +1,12 @@
+mod appservice;
 mod data;
 
 pub use data::Data;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Debug,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -21,10 +22,17 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use base64::{Engine as _, engine::general_purpose};
 
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedServerName, OwnedUserId, ServerName, UInt, UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedServerName,
+    OwnedRoomId, OwnedUserId, RoomId, ServerName, UInt, UserId,
     api::{
         OutgoingRequest,
-        appservice::{self, HomeserverToken, Registration},
+        appservice::{
+            HomeserverToken, Registration,
+            event::push_events::v1::{
+                AnyAppserviceToDeviceEvent, DeviceLists, EphemeralData,
+                Request as PushEventsRequest,
+            },
+        },
         federation::{
             self,
             transactions::edu::{
@@ -37,7 +45,9 @@ use ruma::{
         AnySyncEphemeralRoomEvent, GlobalAccountDataEventType, push_rules::PushRulesEvent,
         receipt::ReceiptType,
     },
-    push, uint,
+    push,
+    serde::Raw,
+    uint,
 };
 use tokio::{
     select,
@@ -82,8 +92,17 @@ impl OutgoingKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SendingEventType {
-    Pdu(Vec<u8>), // pduid
-    Edu(Vec<u8>), // pdu json
+    Pdu(Vec<u8>),       // pduid
+    Edu(Vec<u8>),       // pdu json
+    Ephemeral(Vec<u8>), // ephemeral 事件 JSON
+    ToDevice(Vec<u8>),  // to-device 事件 JSON
+}
+
+/// 计算发送失败后的重试退避时间：`30s * tries^2`，封顶 24 小时。
+pub fn retry_backoff_duration(tries: u32) -> Duration {
+    let tries = u64::from(tries);
+    let seconds = 30_u64.saturating_mul(tries).saturating_mul(tries);
+    Duration::from_secs(seconds.min(60 * 60 * 24))
 }
 
 pub struct Service {
@@ -93,12 +112,64 @@ pub struct Service {
     pub(super) maximum_requests: Arc<Semaphore>,
     pub sender: mpsc::UnboundedSender<(OutgoingKind, SendingEventType, Vec<u8>)>,
     receiver: Mutex<mpsc::UnboundedReceiver<(OutgoingKind, SendingEventType, Vec<u8>)>>,
+    /// 与 `mark_device_key_update` 共用，保护 device list 变更计数与扫描的一致性。
+    device_list_lock: StdMutex<()>,
 }
 
 enum TransactionStatus {
     Running,
     Failed(u32, Instant), // number of times failed, time of last failure
     Retrying(u32),        // number of times failed
+}
+
+/// 计算最早需要重试的失败事务截止时间。
+fn next_retry_deadline(
+    statuses: &HashMap<OutgoingKind, TransactionStatus>,
+) -> Option<Instant> {
+    statuses
+        .values()
+        .filter_map(|status| match status {
+            TransactionStatus::Failed(tries, time) => {
+                Some(*time + retry_backoff_duration(*tries))
+            }
+            TransactionStatus::Running | TransactionStatus::Retrying(_) => None,
+        })
+        .min()
+}
+
+/// 判断某个 appservice 是否对指定房间的临时事件感兴趣。
+///
+/// `sender_matches` 只对本地用户生效，避免把 users 命名空间误用于远程用户。
+fn ephemeral_interest_for_room(
+    info: &crate::service::appservice::RegistrationInfo,
+    room_id: &RoomId,
+    sender: Option<&UserId>,
+) -> Result<bool> {
+    if !info.registration.receive_ephemeral {
+        return Ok(false);
+    }
+
+    let in_room = services()
+        .rooms
+        .state_cache
+        .appservice_in_room(room_id, info)?;
+    let sender_matches = sender.is_some_and(|sender| {
+        sender.server_name() == services().globals.server_name() && info.is_user_match(sender)
+    });
+    let room_matches = info.rooms.is_match(room_id.as_str());
+    let alias_matches = if in_room || sender_matches || room_matches {
+        false
+    } else {
+        appservice::aliases_match_room(room_id, info)
+    };
+
+    Ok(appservice::ephemeral_interest(
+        info.registration.receive_ephemeral,
+        in_room,
+        sender_matches,
+        room_matches,
+        alias_matches,
+    ))
 }
 
 impl Service {
@@ -109,7 +180,15 @@ impl Service {
             sender,
             receiver: Mutex::new(receiver),
             maximum_requests: Arc::new(Semaphore::new(config.max_concurrent_requests as usize)),
+            device_list_lock: StdMutex::new(()),
         })
+    }
+
+    /// 获取 device list 变更锁；数据库写 keychange 与发送事务计算 watermark 都需持有。
+    pub(crate) fn lock_device_list_updates(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.device_list_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn start_handler(self: &Arc<Self>) {
@@ -127,14 +206,16 @@ impl Service {
         let mut current_transaction_status = HashMap::<OutgoingKind, TransactionStatus>::new();
 
         // Retry requests we could not finish yet
-        let mut initial_transactions = HashMap::<OutgoingKind, Vec<SendingEventType>>::new();
+        let mut initial_transactions =
+            HashMap::<OutgoingKind, Vec<(SendingEventType, Vec<u8>)>>::new();
 
         for (key, outgoing_kind, event) in self.db.active_requests().filter_map(|r| r.ok()) {
             let entry = initial_transactions
                 .entry(outgoing_kind.clone())
                 .or_default();
 
-            if entry.len() > 30 {
+            // 每批最多保留 30 条 active 事件
+            if entry.len() >= 30 {
                 warn!(
                     "Dropping some current events: {:?} {:?} {:?}",
                     key, outgoing_kind, event
@@ -143,15 +224,25 @@ impl Service {
                 continue;
             }
 
-            entry.push(event);
+            entry.push((event, key));
         }
 
-        for (outgoing_kind, events) in initial_transactions {
+        for (outgoing_kind, events_with_keys) in initial_transactions {
             current_transaction_status.insert(outgoing_kind.clone(), TransactionStatus::Running);
-            futures.push(Self::handle_events(outgoing_kind.clone(), events));
+            let keys = events_with_keys
+                .iter()
+                .map(|(_, key)| key.clone())
+                .collect::<Vec<_>>();
+            let events = events_with_keys
+                .into_iter()
+                .map(|(event, _)| event)
+                .collect::<Vec<_>>();
+            futures.push(self.handle_events(outgoing_kind.clone(), events, keys));
         }
 
         loop {
+            let retry_deadline = next_retry_deadline(&current_transaction_status);
+
             select! {
                 Some(response) = futures.next() => {
                     match response {
@@ -164,13 +255,16 @@ impl Service {
                             if !new_events.is_empty() {
                                 // Insert pdus we found
                                 self.db.mark_as_active(&new_events)?;
+                                let keys = new_events
+                                    .iter()
+                                    .map(|(_, key)| key.clone())
+                                    .collect::<Vec<_>>();
+                                let events = new_events
+                                    .into_iter()
+                                    .map(|(event, _)| event)
+                                    .collect::<Vec<_>>();
 
-                                futures.push(
-                                    Self::handle_events(
-                                        outgoing_kind.clone(),
-                                        new_events.into_iter().map(|(event, _)| event).collect(),
-                                    )
-                                );
+                                futures.push(self.handle_events(outgoing_kind.clone(), events, keys));
                             } else {
                                 current_transaction_status.remove(&outgoing_kind);
                             }
@@ -187,13 +281,46 @@ impl Service {
                         }
                     };
                 },
+                _ = async {
+                    match retry_deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    // 退避到期后主动重试失败的 active 批次，不需要等待新事件唤醒
+                    let retry_kinds = current_transaction_status
+                        .iter()
+                        .filter_map(|(kind, status)| match status {
+                            TransactionStatus::Failed(tries, time)
+                                if time.elapsed() >= retry_backoff_duration(*tries) =>
+                            {
+                                Some(kind.clone())
+                            }
+                            TransactionStatus::Running
+                            | TransactionStatus::Retrying(_)
+                            | TransactionStatus::Failed(_, _) => None,
+                        })
+                        .collect::<Vec<_>>();
+
+                    for outgoing_kind in retry_kinds {
+                        if let Ok(Some((events, keys))) = self.select_events(
+                            &outgoing_kind,
+                            Vec::new(),
+                            &mut current_transaction_status,
+                        ) {
+                            futures.push(self.handle_events(outgoing_kind, events, keys));
+                        }
+                    }
+                },
                 Some((outgoing_kind, event, key)) = receiver.recv() => {
-                    if let Ok(Some(events)) = self.select_events(
+                    if let Ok(Some((events, keys))) = self.select_events(
                         &outgoing_kind,
                         vec![(event, key)],
                         &mut current_transaction_status,
                     ) {
-                        futures.push(Self::handle_events(outgoing_kind, events));
+                        futures.push(self.handle_events(outgoing_kind, events, keys));
                     }
                 }
             }
@@ -206,7 +333,7 @@ impl Service {
         outgoing_kind: &OutgoingKind,
         new_events: Vec<(SendingEventType, Vec<u8>)>, // Events we want to send: event and full key
         current_transaction_status: &mut HashMap<OutgoingKind, TransactionStatus>,
-    ) -> Result<Option<Vec<SendingEventType>>> {
+    ) -> Result<Option<(Vec<SendingEventType>, Vec<Vec<u8>>)>> {
         let mut retry = false;
         let mut allow = true;
 
@@ -219,10 +346,7 @@ impl Service {
                 }
                 TransactionStatus::Failed(tries, time) => {
                     // Fail if a request has failed recently (exponential backoff)
-                    let mut min_elapsed_duration = Duration::from_secs(30) * (*tries) * (*tries);
-                    if min_elapsed_duration > Duration::from_secs(60 * 60 * 24) {
-                        min_elapsed_duration = Duration::from_secs(60 * 60 * 24);
-                    }
+                    let min_elapsed_duration = retry_backoff_duration(*tries);
 
                     if time.elapsed() < min_elapsed_duration {
                         allow = false;
@@ -239,17 +363,20 @@ impl Service {
         }
 
         let mut events = Vec::new();
+        let mut keys = Vec::new();
 
         if retry {
             // We retry the previous transaction
-            for (_, e) in self
+            for (key, e) in self
                 .db
                 .active_requests_for(outgoing_kind)
                 .filter_map(|r| r.ok())
             {
+                keys.push(key);
                 events.push(e);
             }
         } else {
+            keys.extend(new_events.iter().map(|(_, key)| key.clone()));
             self.db.mark_as_active(&new_events)?;
             for (e, _) in new_events {
                 events.push(e);
@@ -264,7 +391,7 @@ impl Service {
             }
         }
 
-        Ok(Some(events))
+        Ok(Some((events, keys)))
     }
 
     #[tracing::instrument(skip(self, server_name))]
@@ -441,87 +568,340 @@ impl Service {
         Ok(())
     }
 
+    /// 将一条临时事件（typing / receipt / presence）推送给感兴趣的 appservice。
+    #[tracing::instrument(skip(self, serialized))]
+    pub async fn send_ephemeral_to_appservices(
+        &self,
+        room_id: &RoomId,
+        sender: Option<&UserId>,
+        serialized: Vec<u8>,
+    ) -> Result<()> {
+        // 在持有 appservice 读锁期间完成入队，确保 unregister 的 cleanup_events
+        // 不会与入队交错（unregister 需获取写锁后再清理）。
+        let registrations = services().appservice.read().await;
+        for (id, info) in registrations.iter() {
+            if ephemeral_interest_for_room(info, room_id, sender)? {
+                let outgoing_kind = OutgoingKind::Appservice(id.clone());
+                let event = SendingEventType::Ephemeral(serialized.clone());
+                let keys = self.db.queue_requests(&[(&outgoing_kind, event.clone())])?;
+                self.sender
+                    .send((outgoing_kind, event, keys.into_iter().next().unwrap()))
+                    .unwrap();
+            }
+        }
+        drop(registrations);
+
+        Ok(())
+    }
+
+    /// 将 presence 更新推送给感兴趣的 appservice，每个 appservice 最多入队一次。
+    ///
+    /// 即使发送者没有已加入房间，只要其用户 ID 匹配 appservice 的 users 命名空间
+    /// （或 sender_localpart），仍会收到 presence。
+    #[tracing::instrument(skip(self, room_ids, serialized))]
+    pub async fn send_presence_to_appservices(
+        &self,
+        sender: &UserId,
+        room_ids: &[OwnedRoomId],
+        serialized: Vec<u8>,
+    ) -> Result<()> {
+        let local_server = services().globals.server_name().to_owned();
+        let registrations = services().appservice.read().await;
+        for (id, info) in registrations.iter() {
+            if !info.registration.receive_ephemeral {
+                continue;
+            }
+
+            let sender_matches =
+                sender.server_name() == local_server && info.is_user_match(sender);
+            let mut interested = sender_matches;
+            if !interested {
+                for room_id in room_ids {
+                    if ephemeral_interest_for_room(info, room_id, Some(sender))? {
+                        interested = true;
+                        break;
+                    }
+                }
+            }
+
+            if interested {
+                let outgoing_kind = OutgoingKind::Appservice(id.clone());
+                let event = SendingEventType::Ephemeral(serialized.clone());
+                let keys = self.db.queue_requests(&[(&outgoing_kind, event.clone())])?;
+                self.sender
+                    .send((outgoing_kind, event, keys.into_iter().next().unwrap()))
+                    .unwrap();
+            }
+        }
+        drop(registrations);
+
+        Ok(())
+    }
+
+    /// 将一条 to-device 事件按用户命名空间匹配后入队给对应的 appservice。
+    #[tracing::instrument(skip(self, content))]
+    pub async fn queue_appservice_to_device(
+        &self,
+        sender: &UserId,
+        target_user_id: &UserId,
+        target_device_id: &DeviceId,
+        event_type: &str,
+        content: &serde_json::Value,
+    ) -> Result<()> {
+        // users 命名空间只应用于本地用户
+        if target_user_id.server_name() != services().globals.server_name() {
+            return Ok(());
+        }
+
+        let registrations = services().appservice.read().await;
+        let appservice_ids = registrations
+            .iter()
+            .filter(|(_, info)| info.is_user_match(target_user_id))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+
+        if appservice_ids.is_empty() {
+            return Ok(());
+        }
+
+        let serialized = serde_json::to_vec(&appservice::build_to_device_event_json(
+            sender,
+            target_user_id,
+            target_device_id,
+            event_type,
+            content,
+        ))
+        .expect("to-device event can be serialized");
+
+        for appservice_id in appservice_ids {
+            let outgoing_kind = OutgoingKind::Appservice(appservice_id);
+            let event = SendingEventType::ToDevice(serialized.clone());
+            let keys = self.db.queue_requests(&[(&outgoing_kind, event.clone())])?;
+            self.sender
+                .send((outgoing_kind, event, keys.into_iter().next().unwrap()))
+                .unwrap();
+        }
+        drop(registrations);
+
+        Ok(())
+    }
+
     /// Cleanup event data
     /// Used for instance after we remove an appservice registration
     ///
     #[tracing::instrument(skip(self))]
     pub fn cleanup_events(&self, appservice_id: String) -> Result<()> {
         self.db
-            .delete_all_requests_for(&OutgoingKind::Appservice(appservice_id))?;
+            .delete_all_requests_for(&OutgoingKind::Appservice(appservice_id.clone()))?;
+        self.db.remove_appservice_educount(&appservice_id)?;
 
         Ok(())
     }
 
-    #[tracing::instrument(skip(events, kind))]
+    #[tracing::instrument(skip(self, events, batch_keys, kind))]
     async fn handle_events(
+        &self,
         kind: OutgoingKind,
         events: Vec<SendingEventType>,
+        batch_keys: Vec<Vec<u8>>,
     ) -> Result<OutgoingKind, (OutgoingKind, Error)> {
         match &kind {
             OutgoingKind::Appservice(id) => {
+                // 应用服务可能在发送前/发送期间被注销；视为已处理并清理该批 active 事件，
+                // 不进入无限重试，也不重建 watermark。
+                let Some(registration_info) = services()
+                    .appservice
+                    .read()
+                    .await
+                    .get(id)
+                    .cloned()
+                else {
+                    return Ok(kind.clone());
+                };
+                let registration = registration_info.registration.clone();
+
+                // watermark 在构建事务前记录，只有成功发送后才推进，失败时不推进以便重试。
+                let since = self
+                    .db
+                    .get_appservice_educount(id)
+                    .map_err(|e| (kind.clone(), e))?;
+
                 let mut pdu_jsons = Vec::new();
+                let mut ephemeral_jsons = Vec::new();
+                let mut to_device_jsons = Vec::new();
 
                 for event in &events {
                     match event {
                         SendingEventType::Pdu(pdu_id) => {
-                            pdu_jsons.push(services().rooms.timeline
-                                .get_pdu_from_id(pdu_id)
-                                .map_err(|e| (kind.clone(), e))?
-                                .ok_or_else(|| {
+                            pdu_jsons.push(
+                                services()
+                                    .rooms
+                                    .timeline
+                                    .get_pdu_from_id(pdu_id)
+                                    .map_err(|e| (kind.clone(), e))?
+                                    .ok_or_else(|| {
+                                        (
+                                            kind.clone(),
+                                            Error::bad_database(
+                                                "[Appservice] Event in servernameevent_data not found in db.",
+                                            ),
+                                        )
+                                    })?
+                                    .to_room_event(),
+                            );
+                        }
+                        SendingEventType::Ephemeral(bytes) => {
+                            if !registration.receive_ephemeral {
+                                continue;
+                            }
+                            let raw = serde_json::from_slice::<Raw<EphemeralData>>(bytes)
+                                .map_err(|_| {
                                     (
                                         kind.clone(),
                                         Error::bad_database(
-                                            "[Appservice] Event in servernameevent_data not found in db.",
+                                            "[Appservice] Invalid ephemeral event in queue.",
                                         ),
                                     )
-                                })?
-                                .to_room_event())
+                                })?;
+                            ephemeral_jsons.push(raw);
+                        }
+                        SendingEventType::ToDevice(bytes) => {
+                            let raw =
+                                serde_json::from_slice::<Raw<AnyAppserviceToDeviceEvent>>(bytes)
+                                    .map_err(|_| {
+                                        (
+                                            kind.clone(),
+                                            Error::bad_database(
+                                                "[Appservice] Invalid to-device event in queue.",
+                                            ),
+                                        )
+                                    })?;
+                            to_device_jsons.push(raw);
                         }
                         SendingEventType::Edu(_) => {
-                            // Appservices don't need EDUs (?)
+                            // 旧队列中的 EDU 对 appservice 不单独发送。
                         }
                     }
                 }
 
-                let permit = services().sending.maximum_requests.acquire().await;
+                // 持有 device list 锁完成扫描与 watermark 读取，保证两者之间不会有
+                // 新分配的 keychange 计数漏掉（mark_device_key_update 使用同一把锁）。
+                let (device_list_changes, one_time_keys_count, new_educount) = {
+                    let _device_list_guard = self.lock_device_list_updates();
+                    let mut device_list_changes = BTreeSet::new();
+                    let mut one_time_keys_count: BTreeMap<
+                        OwnedUserId,
+                        BTreeMap<OwnedDeviceId, BTreeMap<OneTimeKeyAlgorithm, UInt>>,
+                    > = BTreeMap::new();
+                    let local_server_name = services().globals.server_name().to_owned();
 
-                let response = match appservice_server::send_request(
-                    services()
-                        .appservice
-                        .get_registration(id)
-                        .await
-                        .ok_or_else(|| {
-                            (
-                                kind.clone(),
-                                Error::bad_database(
-                                    "[Appservice] Could not load registration from db.",
-                                ),
-                            )
-                        })?,
-                    appservice::event::push_events::v1::Request {
-                        //TODO: ephemeral pushing
-                        ephemeral: Vec::new(),
-                        events: pdu_jsons,
-                        txn_id: (&*general_purpose::URL_SAFE_NO_PAD.encode(calculate_hash(
-                            &events
-                                .iter()
-                                .map(|e| match e {
-                                    SendingEventType::Edu(b) | SendingEventType::Pdu(b) => &**b,
-                                })
-                                .collect::<Vec<_>>(),
-                        )))
-                            .into(),
-                    },
-                )
-                .await
-                {
-                    Ok(_) => Ok(kind.clone()),
-                    Err(e) => Err((kind.clone(), e)),
+                    for user_id in services().users.iter() {
+                        let user_id = user_id.map_err(|e| (kind.clone(), e))?;
+                        if user_id.server_name() != local_server_name {
+                            continue;
+                        }
+                        if !registration_info.is_user_match(&user_id) {
+                            continue;
+                        }
+
+                        for changed in services().users.keys_changed(user_id.as_str(), since, None)
+                        {
+                            device_list_changes
+                                .insert(changed.map_err(|e| (kind.clone(), e))?);
+                        }
+                        for room_id in services().rooms.state_cache.rooms_joined(&user_id) {
+                            let room_id = room_id.map_err(|e| (kind.clone(), e))?;
+                            for changed in
+                                services().users.keys_changed(room_id.as_str(), since, None)
+                            {
+                                device_list_changes
+                                    .insert(changed.map_err(|e| (kind.clone(), e))?);
+                            }
+                        }
+
+                        let mut devices = BTreeMap::new();
+                        for device_id in services().users.all_device_ids(&user_id) {
+                            let device_id = device_id.map_err(|e| (kind.clone(), e))?;
+                            let counts = services()
+                                .users
+                                .count_one_time_keys(&user_id, &device_id)
+                                .map_err(|e| (kind.clone(), e))?;
+                            devices.insert(device_id, counts);
+                        }
+                        if !devices.is_empty() {
+                            one_time_keys_count.insert(user_id, devices);
+                        }
+                    }
+
+                    let new_educount = services()
+                        .globals
+                        .current_count()
+                        .map_err(|e| (kind.clone(), e))?;
+
+                    (device_list_changes, one_time_keys_count, new_educount)
                 };
 
+                let device_lists = DeviceLists {
+                    changed: device_list_changes.into_iter().collect(),
+                    // Conduit 目前没有跟踪用户离开加密房间，left 始终为空。
+                    left: Vec::new(),
+                };
+
+                // 所有字段都为空时，不发送事务，直接视为成功。
+                if pdu_jsons.is_empty()
+                    && ephemeral_jsons.is_empty()
+                    && to_device_jsons.is_empty()
+                    && device_lists.is_empty()
+                    && one_time_keys_count.is_empty()
+                {
+                    return Ok(kind.clone());
+                }
+
+                let txn_payload = serde_json::to_vec(&serde_json::json!({
+                    "events": &pdu_jsons,
+                    "device_lists": &device_lists,
+                    "device_one_time_keys_count": &one_time_keys_count,
+                    "ephemeral": &ephemeral_jsons,
+                    "to_device": &to_device_jsons,
+                }))
+                .map_err(|_| {
+                    (
+                        kind.clone(),
+                        Error::bad_database(
+                            "[Appservice] Could not serialize transaction payload.",
+                        ),
+                    )
+                })?;
+                let txn_id = appservice::build_appservice_txn_id(id, &batch_keys, &txn_payload);
+
+                let request = PushEventsRequest {
+                    txn_id: txn_id.into(),
+                    events: pdu_jsons,
+                    device_lists,
+                    device_one_time_keys_count: one_time_keys_count,
+                    // Conduit 不支持 fallback key。
+                    device_unused_fallback_key_types: BTreeMap::new(),
+                    ephemeral: ephemeral_jsons,
+                    to_device: to_device_jsons,
+                };
+
+                let permit = services().sending.maximum_requests.acquire().await;
+                let response = appservice_server::send_request(registration, request).await;
                 drop(permit);
 
-                response
+                match response {
+                    Ok(_) => {
+                        // 发送期间可能已被注销：不要为已注销的注册重建 watermark
+                        if services().appservice.get_registration(id).await.is_none() {
+                            return Ok(kind.clone());
+                        }
+                        self.db
+                            .set_appservice_educount(id, new_educount)
+                            .map_err(|e| (kind.clone(), e))?;
+                        Ok(kind.clone())
+                    }
+                    Err(e) => Err((kind.clone(), e)),
+                }
             }
             OutgoingKind::Push(userid, pushkey) => {
                 let mut pdus = Vec::new();
@@ -544,8 +924,10 @@ impl Service {
                                     })?,
                             );
                         }
-                        SendingEventType::Edu(_) => {
-                            // Push gateways don't need EDUs (?)
+                        SendingEventType::Edu(_)
+                        | SendingEventType::Ephemeral(_)
+                        | SendingEventType::ToDevice(_) => {
+                            // Push gateways don't need EDUs / ephemeral / to-device (?)
                         }
                     }
                 }
@@ -632,6 +1014,9 @@ impl Service {
                                 edu_jsons.push(raw);
                             }
                         }
+                        SendingEventType::Ephemeral(_) | SendingEventType::ToDevice(_) => {
+                            // Federation 发送不会出现这两种事件类型，忽略即可。
+                        }
                     }
                 }
 
@@ -649,7 +1034,10 @@ impl Service {
                                 &events
                                     .iter()
                                     .map(|e| match e {
-                                        SendingEventType::Edu(b) | SendingEventType::Pdu(b) => &**b,
+                                        SendingEventType::Pdu(b)
+                                        | SendingEventType::Edu(b)
+                                        | SendingEventType::Ephemeral(b)
+                                        | SendingEventType::ToDevice(b) => &**b,
                                     })
                                     .collect::<Vec<_>>(),
                             ),
@@ -721,5 +1109,75 @@ impl Service {
         drop(permit);
 
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransactionStatus, next_retry_deadline, retry_backoff_duration};
+    use crate::service::sending::OutgoingKind;
+    use std::{collections::HashMap, time::Duration, time::Instant};
+
+    #[test]
+    fn next_retry_deadline_picks_earliest_failed_transaction() {
+        let now = Instant::now();
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            OutgoingKind::Appservice("as-1".to_owned()),
+            TransactionStatus::Running,
+        );
+        statuses.insert(
+            OutgoingKind::Appservice("as-2".to_owned()),
+            TransactionStatus::Failed(1, now),
+        );
+        statuses.insert(
+            OutgoingKind::Appservice("as-3".to_owned()),
+            TransactionStatus::Failed(2, now + Duration::from_secs(5)),
+        );
+        statuses.insert(
+            OutgoingKind::Appservice("as-4".to_owned()),
+            TransactionStatus::Retrying(1),
+        );
+
+        // as-2: now + 30s；as-3: now+5s + 120s；最早为 as-2
+        assert_eq!(next_retry_deadline(&statuses), Some(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn next_retry_deadline_is_none_without_failed_transactions() {
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            OutgoingKind::Appservice("as-1".to_owned()),
+            TransactionStatus::Running,
+        );
+        statuses.insert(
+            OutgoingKind::Appservice("as-2".to_owned()),
+            TransactionStatus::Retrying(1),
+        );
+        assert_eq!(next_retry_deadline(&statuses), None);
+    }
+
+    #[test]
+    fn retry_backoff_duration_formula_and_cap() {
+        assert_eq!(retry_backoff_duration(0), Duration::from_secs(0));
+        assert_eq!(retry_backoff_duration(1), Duration::from_secs(30));
+        assert_eq!(retry_backoff_duration(2), Duration::from_secs(120));
+        assert_eq!(retry_backoff_duration(10), Duration::from_secs(3000));
+        assert_eq!(
+            retry_backoff_duration(53),
+            Duration::from_secs(30 * 53 * 53)
+        );
+        assert_eq!(
+            retry_backoff_duration(54),
+            Duration::from_secs(60 * 60 * 24)
+        );
+        assert_eq!(
+            retry_backoff_duration(100),
+            Duration::from_secs(60 * 60 * 24)
+        );
+        assert_eq!(
+            retry_backoff_duration(u32::MAX),
+            Duration::from_secs(60 * 60 * 24)
+        );
     }
 }

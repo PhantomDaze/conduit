@@ -898,11 +898,28 @@ pub async fn send_transaction_message_route(
                                     content: ReceiptEventContent(receipt_content),
                                     room_id: room_id.clone(),
                                 };
+                                let ephemeral_event = event.clone();
                                 services()
                                     .rooms
                                     .edus
                                     .read_receipt
                                     .readreceipt_update(&user_id, &room_id, event)?;
+
+                                // 与本地已读回执路径一致，转发给感兴趣的 appservice
+                                let serialized = serde_json::to_vec(
+                                    &ruma::api::appservice::event::push_events::v1::EphemeralData::Receipt(
+                                        ephemeral_event,
+                                    ),
+                                )
+                                .expect("receipt ephemeral event can be serialized");
+                                services()
+                                    .sending
+                                    .send_ephemeral_to_appservices(
+                                        &room_id,
+                                        Some(&user_id),
+                                        serialized,
+                                    )
+                                    .await?;
                             } else {
                                 // TODO fetch missing events
                                 debug!("No known event ids in read receipt: {:?}", user_updates);
@@ -937,6 +954,32 @@ pub async fn send_transaction_message_route(
                             .typing_remove(&typing.user_id, &typing.room_id)
                             .await?;
                     }
+
+                    // 转发联邦 typing 的完整最新状态给感兴趣的 appservice
+                    let typing_event = ruma::events::typing::TypingEvent {
+                        content: services()
+                            .rooms
+                            .edus
+                            .typing
+                            .typings_all(&typing.room_id)
+                            .await?
+                            .content,
+                        room_id: typing.room_id.clone(),
+                    };
+                    let serialized = serde_json::to_vec(
+                        &ruma::api::appservice::event::push_events::v1::EphemeralData::Typing(
+                            typing_event,
+                        ),
+                    )
+                    .expect("typing ephemeral event can be serialized");
+                    services()
+                        .sending
+                        .send_ephemeral_to_appservices(
+                            &typing.room_id,
+                            Some(&typing.user_id),
+                            serialized,
+                        )
+                        .await?;
                 }
             }
             Edu::DeviceListUpdate(DeviceListUpdateContent { user_id, .. }) => {
@@ -957,41 +1000,61 @@ pub async fn send_transaction_message_route(
                         .existing_txnid(&sender, None, &message_id)?
                         .is_none()
                 {
+                    let event_type = ev_type.to_string();
+
                     for (target_user_id, map) in &messages {
                         for (target_device_id_maybe, event) in map {
+                            // 反序列化一次，供本地 to-device 存储与 appservice 队列复用
+                            let content: serde_json::Value = event.deserialize_as().map_err(|e| {
+                                warn!("To-Device event is invalid: {event:?} {e}");
+                                Error::BadRequest(ErrorKind::InvalidParam, "Event is invalid")
+                            })?;
+
                             match target_device_id_maybe {
                                 DeviceIdOrAllDevices::DeviceId(target_device_id) => {
                                     services().users.add_to_device_event(
                                         &sender,
                                         target_user_id,
                                         target_device_id,
-                                        &ev_type.to_string(),
-                                        event.deserialize_as().map_err(|e| {
-                                            warn!("To-Device event is invalid: {event:?} {e}");
-                                            Error::BadRequest(
-                                                ErrorKind::InvalidParam,
-                                                "Event is invalid",
-                                            )
-                                        })?,
-                                    )?
+                                        &event_type,
+                                        content.clone(),
+                                    )?;
+                                    services()
+                                        .sending
+                                        .queue_appservice_to_device(
+                                            &sender,
+                                            target_user_id,
+                                            target_device_id,
+                                            &event_type,
+                                            &content,
+                                        )
+                                        .await?;
                                 }
 
                                 DeviceIdOrAllDevices::AllDevices => {
-                                    for target_device_id in
-                                        services().users.all_device_ids(target_user_id)
-                                    {
+                                    // 先收集设备列表，避免非 Send 的数据库迭代器跨越 await
+                                    let target_device_ids = services()
+                                        .users
+                                        .all_device_ids(target_user_id)
+                                        .collect::<Result<Vec<_>>>()?;
+                                    for target_device_id in target_device_ids {
                                         services().users.add_to_device_event(
                                             &sender,
                                             target_user_id,
-                                            &target_device_id?,
-                                            &ev_type.to_string(),
-                                            event.deserialize_as().map_err(|_| {
-                                                Error::BadRequest(
-                                                    ErrorKind::InvalidParam,
-                                                    "Event is invalid",
-                                                )
-                                            })?,
+                                            &target_device_id,
+                                            &event_type,
+                                            content.clone(),
                                         )?;
+                                        services()
+                                            .sending
+                                            .queue_appservice_to_device(
+                                                &sender,
+                                                target_user_id,
+                                                &target_device_id,
+                                                &event_type,
+                                                &content,
+                                            )
+                                            .await?;
                                     }
                                 }
                             }
@@ -2089,6 +2152,15 @@ pub async fn create_invite_route(
                         Some(invite_state),
                         true,
                     );
+
+                    // 邀请目标是本地 bot 时触发自动接受/保留待处理邀请，失败不阻断响应
+                    if let Err(e) = services().bots.on_membership_invite(
+                        &invited_user,
+                        &room_id,
+                        MembershipState::Invite,
+                    ) {
+                        warn!("Failed to handle bot invite for {invited_user} in {room_id}: {e}");
+                    }
                 }
             });
         } else {
@@ -2100,6 +2172,15 @@ pub async fn create_invite_route(
                 Some(invite_state),
                 true,
             )?;
+
+            // 邀请目标是本地 bot 时触发自动接受/保留待处理邀请，失败不阻断响应
+            if let Err(e) = services().bots.on_membership_invite(
+                &invited_user,
+                &room_id,
+                MembershipState::Invite,
+            ) {
+                warn!("Failed to handle bot invite for {invited_user} in {room_id}: {e}");
+            }
         }
     }
 

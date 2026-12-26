@@ -817,6 +817,33 @@ pub(crate) async fn invite_helper(
                 .entry(room_id.to_owned())
                 .or_default(),
         );
+
+        // 先完成发送者的成员与邀请权限校验，再查询应用服务，避免无权限用户
+        // 触发对外查询或虚拟用户创建。
+        {
+            let state_lock = mutex_state.lock().await;
+            if !services().rooms.state_accessor.user_can_invite(
+                room_id,
+                sender_user,
+                user_id,
+                &state_lock,
+            )? {
+                return Err(Error::BadRequest(
+                    ErrorKind::Forbidden,
+                    "Event is not authorized.",
+                ));
+            }
+        }
+
+        // 邀请本地未知用户前检查其是否存在；若匹配 appservice users 命名空间，
+        // 会向 appservice 查询并确认该虚拟用户确实已创建。
+        if !services().users.exists(user_id)? {
+            services()
+                .appservice
+                .ensure_user_exists(&user_id.to_owned())
+                .await?;
+        }
+
         let state_lock = mutex_state.lock().await;
 
         let profile = services().users.profile(sender_user)?;

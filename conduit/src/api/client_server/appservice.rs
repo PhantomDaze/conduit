@@ -56,6 +56,13 @@ pub async fn ping_appservice_route(
                         Error::BadRequest(ErrorKind::ConnectionFailed, "Failed to ping appservice")
                     }
                 }
+                Error::AppserviceBadStatus { status, body } => Error::BadRequest(
+                    ErrorKind::BadStatus(BadStatusErrorData {
+                        status: http::StatusCode::from_u16(status).ok(),
+                        body: Some(body),
+                    }),
+                    "Ping returned error status",
+                ),
                 Error::BadServerResponse(_) => Error::BadRequest(
                     ErrorKind::ConnectionFailed,
                     "Received invalid response from appservice",

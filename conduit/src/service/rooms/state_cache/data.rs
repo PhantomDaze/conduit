@@ -30,6 +30,9 @@ pub trait Data: Send + Sync {
 
     fn appservice_in_room(&self, room_id: &RoomId, appservice: &RegistrationInfo) -> Result<bool>;
 
+    /// 清理指定 appservice 在所有房间的成员缓存条目（注销 appservice 时调用）。
+    fn clear_appservice_cache(&self, appservice_id: &str) -> Result<()>;
+
     /// Makes a user forget a room.
     fn forget(&self, room_id: &RoomId, user_id: &UserId) -> Result<()>;
 

@@ -33,6 +33,8 @@ pub async fn send_event_to_device_route(
         return Ok(send_event_to_device::v3::Response {});
     }
 
+    let event_type = body.event_type.to_string();
+
     for (target_user_id, map) in &body.messages {
         for (target_device_id_maybe, event) in map {
             if target_user_id.server_name() != services().globals.server_name() {
@@ -59,30 +61,55 @@ pub async fn send_event_to_device_route(
                 continue;
             }
 
+            // 内容只反序列化一次，同时供本地存储与 appservice 队列复用。
+            let content: serde_json::Value = event.deserialize_as().map_err(|_| {
+                Error::BadRequest(ErrorKind::InvalidParam, "Event is invalid")
+            })?;
+
             match target_device_id_maybe {
                 DeviceIdOrAllDevices::DeviceId(target_device_id) => {
                     services().users.add_to_device_event(
                         &sender_user,
                         target_user_id,
                         target_device_id,
-                        &body.event_type.to_string(),
-                        event.deserialize_as().map_err(|_| {
-                            Error::BadRequest(ErrorKind::InvalidParam, "Event is invalid")
-                        })?,
-                    )?
+                        &event_type,
+                        content.clone(),
+                    )?;
+                    services()
+                        .sending
+                        .queue_appservice_to_device(
+                            &sender_user,
+                            target_user_id,
+                            target_device_id,
+                            &event_type,
+                            &content,
+                        )
+                        .await?;
                 }
 
                 DeviceIdOrAllDevices::AllDevices => {
-                    for target_device_id in services().users.all_device_ids(target_user_id) {
+                    let target_device_ids = services()
+                        .users
+                        .all_device_ids(target_user_id)
+                        .collect::<Result<Vec<_>>>()?;
+                    for target_device_id in target_device_ids {
                         services().users.add_to_device_event(
                             &sender_user,
                             target_user_id,
-                            &target_device_id?,
-                            &body.event_type.to_string(),
-                            event.deserialize_as().map_err(|_| {
-                                Error::BadRequest(ErrorKind::InvalidParam, "Event is invalid")
-                            })?,
+                            &target_device_id,
+                            &event_type,
+                            content.clone(),
                         )?;
+                        services()
+                            .sending
+                            .queue_appservice_to_device(
+                                &sender_user,
+                                target_user_id,
+                                &target_device_id,
+                                &event_type,
+                                &content,
+                            )
+                            .await?;
                     }
                 }
             }

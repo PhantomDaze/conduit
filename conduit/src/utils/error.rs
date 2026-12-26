@@ -15,6 +15,10 @@ use crate::RumaResponse;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// appservice 请求缺少 `device_id` 查询参数断言时的统一错误文案（MSC3202）。
+pub const MISSING_DEVICE_ID_ASSERTION: &str =
+    "Missing device_id assertion for appservice request";
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[cfg(feature = "sqlite")]
@@ -57,6 +61,9 @@ pub enum Error {
     CannotDeleteS3File(String), // This is only needed when an S3 deletion fails
     #[error("{0}")]
     BadServerResponse(&'static str),
+    /// appservice 返回了非 2xx HTTP 状态（用于 ping 等需要状态信息的调用方）。
+    #[error("Appservice returned bad status {status}")]
+    AppserviceBadStatus { status: u16, body: String },
     #[error("{source}")]
     BadConfig {
         #[from]
@@ -71,6 +78,13 @@ pub enum Error {
     Uiaa(Box<UiaaInfo>),
     #[error("{n}: {1}", n = _0.errcode())]
     BadRequest(ErrorKind, &'static str),
+    /// 通用 Matrix 自定义错误：直接输出指定的 `errcode` 与 `error` 文案。
+    #[error("{errcode}: {message}")]
+    CustomMatrix {
+        status: StatusCode,
+        errcode: &'static str,
+        message: &'static str,
+    },
     #[error("{0}")]
     Conflict(&'static str), // This is only needed for when a room alias already exists
     #[cfg(feature = "conduit_bin")]
@@ -118,6 +132,22 @@ impl Error {
                 message: format!("Answer from {origin}: {error}"),
             });
             return RumaResponse(UiaaResponse::MatrixError(error));
+        }
+
+        if let Self::CustomMatrix {
+            status,
+            errcode,
+            message,
+        } = self
+        {
+            let body = ErrorBody::Json(serde_json::json!({
+                "errcode": errcode,
+                "error": message,
+            }));
+            return RumaResponse(UiaaResponse::MatrixError(RumaError {
+                status_code: *status,
+                body,
+            }));
         }
 
         let message = format!("{self}");
@@ -174,6 +204,58 @@ impl Error {
 impl From<Infallible> for Error {
     fn from(i: Infallible) -> Self {
         match i {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruma::api::OutgoingResponseExt;
+
+    #[test]
+    fn custom_matrix_error_maps_to_exact_json_body() {
+        let error = Error::CustomMatrix {
+            status: StatusCode::BAD_REQUEST,
+            errcode: "M_UNKNOWN_DEVICE",
+            message: "Unknown device",
+        };
+
+        let response = error.to_response();
+        let UiaaResponse::MatrixError(matrix_error) = response.0 else {
+            panic!("CustomMatrix 应映射为 UiaaResponse::MatrixError");
+        };
+        assert_eq!(matrix_error.status_code, StatusCode::BAD_REQUEST);
+
+        let http_response = matrix_error
+            .try_into_http_response::<Vec<u8>>()
+            .expect("JSON 错误响应应可序列化");
+        assert_eq!(http_response.status(), StatusCode::BAD_REQUEST);
+
+        let body: serde_json::Value =
+            serde_json::from_slice(http_response.body()).expect("响应体应为合法 JSON");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "errcode": "M_UNKNOWN_DEVICE",
+                "error": "Unknown device",
+            })
+        );
+        assert_eq!(body.as_object().expect("错误体应为 JSON 对象").len(), 2);
+    }
+
+    #[test]
+    fn custom_matrix_error_preserves_status_code() {
+        let error = Error::CustomMatrix {
+            status: StatusCode::FORBIDDEN,
+            errcode: "M_FORBIDDEN",
+            message: "Nope",
+        };
+
+        let response = error.to_response();
+        let UiaaResponse::MatrixError(matrix_error) = response.0 else {
+            panic!("CustomMatrix 应映射为 UiaaResponse::MatrixError");
+        };
+        assert_eq!(matrix_error.status_code, StatusCode::FORBIDDEN);
     }
 }
 

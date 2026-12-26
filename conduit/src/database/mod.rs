@@ -200,6 +200,10 @@ pub struct KeyValueDatabase {
     //pub appservice: appservice::Appservice,
     pub(super) id_appserviceregistrations: Arc<dyn KvTree>,
 
+    //pub bots: bots::Bots,
+    /// Bot 记录：app_id -> BotRecord JSON
+    pub(super) id_bots: Arc<dyn KvTree>,
+
     //pub pusher: pusher::PushData,
     pub(super) senderkey_pusher: Arc<dyn KvTree>,
 
@@ -397,6 +401,7 @@ impl KeyValueDatabase {
             servernameevent_data: builder.open_tree("servernameevent_data")?,
             servercurrentevent_data: builder.open_tree("servercurrentevent_data")?,
             id_appserviceregistrations: builder.open_tree("id_appserviceregistrations")?,
+            id_bots: builder.open_tree("id_bots")?,
             senderkey_pusher: builder.open_tree("senderkey_pusher")?,
             global: builder.open_tree("global")?,
             server_signingkeys: builder.open_tree("server_signingkeys")?,

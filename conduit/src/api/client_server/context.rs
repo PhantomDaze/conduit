@@ -1,4 +1,4 @@
-use crate::{Error, Result, Ruma, api::UserOrAppserviceInfo, services};
+use crate::{Error, Result, Ruma, api::UserOrAppserviceInfo, services, utils};
 use ruma::{
     api::{
         client::{context::get_context, filter::LazyLoadOptions},
@@ -29,7 +29,7 @@ pub async fn get_context_route(
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
             ErrorKind::MissingParam,
-            "Missing associated device (i.e. is appservice)",
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 

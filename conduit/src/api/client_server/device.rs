@@ -7,7 +7,7 @@ use ruma::api::{
     error::ErrorKind,
 };
 
-use super::SESSION_ID_LENGTH;
+use super::{SESSION_ID_LENGTH, TOKEN_LENGTH};
 
 /// # `GET /_matrix/client/r0/devices`
 ///
@@ -41,19 +41,41 @@ pub async fn get_device_route(
 /// # `PUT /_matrix/client/r0/devices/{deviceId}`
 ///
 /// Updates the metadata on a given device of the sender user.
+///
+/// MSC3202 允许 appservice 通过该端点创建尚不存在的设备。
 pub async fn update_device_route(
     body: Ruma<update_device::v3::Request>,
 ) -> Result<update_device::v3::Response> {
-    let mut device = services()
-        .users
-        .get_device_metadata(&body.sender.user_id, &body.device_id)?
-        .ok_or(Error::BadRequest(ErrorKind::NotFound, "Device not found."))?;
+    let Ruma { body, sender, .. } = body;
 
-    device.display_name.clone_from(&body.display_name);
+    let UserOrAppserviceInfo {
+        user_id: sender_user,
+        appservice_info,
+        ..
+    } = sender;
 
-    services()
-        .users
-        .update_device_metadata(&body.sender.user_id, &body.device_id, &device)?;
+    if let Some(mut device) =
+        services()
+            .users
+            .get_device_metadata(&sender_user, &body.device_id)?
+    {
+        device.display_name.clone_from(&body.display_name);
+
+        services()
+            .users
+            .update_device_metadata(&sender_user, &body.device_id, &device)?;
+    } else if appservice_info.is_some() {
+        // appservice 创建设备时使用随机不可用的访问 token，仅用于占位
+        let token = utils::random_string(TOKEN_LENGTH);
+        services().users.create_device(
+            &sender_user,
+            &body.device_id,
+            &token,
+            body.display_name.clone(),
+        )?;
+    } else {
+        return Err(Error::BadRequest(ErrorKind::NotFound, "Device not found."));
+    }
 
     Ok(update_device::v3::Response {})
 }
@@ -79,13 +101,21 @@ pub async fn delete_device_route(
     let UserOrAppserviceInfo {
         user_id: sender_user,
         device_id: sender_device,
-        appservice_info: _,
+        appservice_info,
     } = sender;
+
+    // MSC3202：appservice 可以直接删除用户的任意设备，无需 sender_device 断言与 UIAA
+    if appservice_info.is_some() {
+        services()
+            .users
+            .remove_device(&sender_user, &body.device_id)?;
+        return Ok(delete_device::v3::Response {});
+    }
 
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
             ErrorKind::MissingParam,
-            "Missing associated device (i.e. is appservice)",
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 
@@ -149,13 +179,21 @@ pub async fn delete_devices_route(
     let UserOrAppserviceInfo {
         user_id: sender_user,
         device_id: sender_device,
-        appservice_info: _,
+        appservice_info,
     } = sender;
+
+    // MSC3202：appservice 可以直接删除用户的任意设备，无需 sender_device 断言与 UIAA
+    if appservice_info.is_some() {
+        for device_id in &body.devices {
+            services().users.remove_device(&sender_user, device_id)?;
+        }
+        return Ok(delete_devices::v3::Response {});
+    }
 
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
             ErrorKind::MissingParam,
-            "Missing associated device (i.e. is appservice)",
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 

@@ -37,3 +37,7 @@ doc-generators = ["conduit-macros/doc-generators"]
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# 仅用于测试中解析 [global.ai] 配置
+figment = { version = "0.10", features = ["toml"] }

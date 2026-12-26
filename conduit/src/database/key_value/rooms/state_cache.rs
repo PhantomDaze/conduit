@@ -221,10 +221,14 @@ impl service::rooms::state_cache::Data for KeyValueDatabase {
             )
             .ok();
 
+            let local_server_name = services().globals.server_name();
             let in_room = bridge_user_id
                 .is_some_and(|id| self.is_joined(&id, room_id).unwrap_or(false))
                 || self.room_members(room_id).any(|userid| {
-                    userid.is_ok_and(|userid| appservice.users.is_match(userid.as_str()))
+                    userid.is_ok_and(|userid| {
+                        userid.server_name() == local_server_name
+                            && appservice.users.is_match(userid.as_str())
+                    })
                 });
 
             self.appservice_in_room_cache
@@ -236,6 +240,17 @@ impl service::rooms::state_cache::Data for KeyValueDatabase {
 
             Ok(in_room)
         }
+    }
+
+    #[tracing::instrument(skip(self))]
+    fn clear_appservice_cache(&self, appservice_id: &str) -> Result<()> {
+        let mut cache = self.appservice_in_room_cache.write().unwrap();
+        for room_cache in cache.values_mut() {
+            room_cache.remove(appservice_id);
+        }
+        // 顺手移除已经变空的房间条目，避免缓存无限增长
+        cache.retain(|_, room_cache| !room_cache.is_empty());
+        Ok(())
     }
 
     /// Makes a user forget a room.

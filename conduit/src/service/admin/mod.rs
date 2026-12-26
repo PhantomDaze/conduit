@@ -365,6 +365,70 @@ enum AdminCommand {
     /// Parses a JSON object as an event then creates a hash and signs it, putting a room
     /// version as an argument, and the json in a codeblock
     HashAndSignEvent { room_version_id: RoomVersionId },
+
+    /// 创建一个新的 bot（虚拟用户），并返回仅显示一次的 API key
+    ///
+    /// 默认自动接受房间邀请（auto_accept_invites=true）。
+    /// 可使用 `--auto-accept-invites true|false` 指定策略，
+    /// 也可以只写裸 flag `--auto-accept-invites`（等价于 true）。
+    CreateBot {
+        /// Bot 的显示名称（去除首尾空白后 1~64 个字符，不能含控制字符）
+        name: String,
+        /// 是否自动接受房间邀请；缺省为 true
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(bool),
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
+        auto_accept_invites: Option<bool>,
+    },
+
+    /// 列出所有已创建的 bot
+    ListBots,
+
+    /// 删除指定 bot 的记录（记录删除后，其虚拟用户仍会保留）
+    DeleteBot {
+        /// 要删除的 bot 的 app_id
+        app_id: String,
+    },
+
+    /// 重新生成指定 bot 的 API key（旧 key 立即失效）
+    RotateBotKey {
+        /// 要轮换 API key 的 bot 的 app_id
+        app_id: String,
+    },
+
+    /// 设置指定 bot 是否自动接受房间邀请
+    SetBotAutoAcceptInvites {
+        /// 目标 bot 的 app_id
+        app_id: String,
+        /// true 或 false
+        #[arg(action = clap::ArgAction::Set, value_parser = clap::value_parser!(bool))]
+        auto_accept_invites: bool,
+    },
+
+    /// 列出指定 bot 待处理的房间邀请
+    BotInvites {
+        /// 目标 bot 的 app_id
+        app_id: String,
+    },
+
+    /// 让指定 bot 接受某个房间的邀请
+    AcceptBotInvite {
+        /// 目标 bot 的 app_id
+        app_id: String,
+        /// 要加入的房间 ID，例如 !room:example.com
+        room_id: OwnedRoomId,
+    },
+
+    /// 让指定 bot 拒绝某个房间的邀请
+    RejectBotInvite {
+        /// 目标 bot 的 app_id
+        app_id: String,
+        /// 要拒绝的房间 ID，例如 !room:example.com
+        room_id: OwnedRoomId,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -416,7 +480,10 @@ pub struct ListMediaArgs {
 
 #[derive(Debug)]
 pub enum AdminRoomEvent {
-    ProcessMessage(String),
+    ProcessMessage {
+        room_message: String,
+        sender: OwnedUserId,
+    },
     SendMessage(Box<RoomMessageEventContent>),
 }
 
@@ -454,7 +521,7 @@ impl Service {
                     Some(event) = receiver.recv() => {
                         let message_content = match event {
                             AdminRoomEvent::SendMessage(content) => (*content).into(),
-                            AdminRoomEvent::ProcessMessage(room_message) => self.process_admin_message(room_message).await,
+                            AdminRoomEvent::ProcessMessage { room_message, sender } => self.process_admin_message(room_message, sender).await,
                         };
 
                         let mutex_state = Arc::clone(
@@ -492,9 +559,12 @@ impl Service {
         }
     }
 
-    pub fn process_message(&self, room_message: String) {
+    pub fn process_message(&self, room_message: String, sender: OwnedUserId) {
         self.sender
-            .send(AdminRoomEvent::ProcessMessage(room_message))
+            .send(AdminRoomEvent::ProcessMessage {
+                room_message,
+                sender,
+            })
             .unwrap();
     }
 
@@ -505,7 +575,11 @@ impl Service {
     }
 
     // Parse and process a message from the admin room
-    async fn process_admin_message(&self, room_message: String) -> MessageType {
+    async fn process_admin_message(
+        &self,
+        room_message: String,
+        sender: OwnedUserId,
+    ) -> MessageType {
         let mut lines = room_message.lines().filter(|l| !l.trim().is_empty());
         let command_line = lines.next().expect("each string has at least one line");
         let body: Vec<_> = lines.collect();
@@ -521,7 +595,7 @@ impl Service {
             }
         };
 
-        match self.process_admin_command(admin_command, body).await {
+        match self.process_admin_command(admin_command, body, sender).await {
             Ok(reply_message) => reply_message,
             Err(error) => {
                 let markdown_message = format!(
@@ -567,6 +641,7 @@ impl Service {
         &self,
         command: AdminCommand,
         body: Vec<&str>,
+        sender: OwnedUserId,
     ) -> Result<MessageType> {
         let reply_message_content = match command {
             AdminCommand::RegisterAppservice => {
@@ -1635,6 +1710,137 @@ impl Service {
                 }
                 .into()
             }
+            AdminCommand::CreateBot {
+                name,
+                auto_accept_invites,
+            } => {
+                let auto_accept_invites = auto_accept_invites.unwrap_or(true);
+                match services().bots.create_bot(&name, &sender, auto_accept_invites) {
+                    Ok(created) => RoomMessageEventContent::text_plain(format!(
+                        "Bot created successfully.\n\
+                         app_id: {}\n\
+                         user_id: {}\n\
+                         api_key: {}\n\
+                         auto_accept_invites: {}\n\
+                         \n\
+                         IMPORTANT: The API key is shown only once and cannot be retrieved again. Save it securely now.",
+                        created.bot.app_id,
+                        created.bot.user_id,
+                        created.api_key,
+                        created.bot.auto_accept_invites,
+                    )),
+                    Err(e) => RoomMessageEventContent::text_plain(format!(
+                        "Failed to create bot: {e}"
+                    )),
+                }
+                .into()
+            }
+            AdminCommand::ListBots => match services().bots.list_bots() {
+                Ok(bots) => {
+                    if bots.is_empty() {
+                        RoomMessageEventContent::text_plain("No bots have been created yet.")
+                    } else {
+                        let mut output = format!("Bots ({}):\n", bots.len());
+                        for bot in bots {
+                            output.push_str(&format!(
+                                "- app_id: {}\n  name: {}\n  user_id: {}\n  api_key_prefix: {}\n  auto_accept_invites: {}\n  enabled: {}\n",
+                                bot.app_id,
+                                bot.name,
+                                bot.user_id,
+                                bot.api_key_prefix,
+                                bot.auto_accept_invites,
+                                bot.enabled,
+                            ));
+                        }
+                        RoomMessageEventContent::text_plain(output)
+                    }
+                }
+                Err(e) => RoomMessageEventContent::text_plain(format!("Failed to list bots: {e}")),
+            }
+            .into(),
+            AdminCommand::DeleteBot { app_id } => match services().bots.delete_bot(&app_id) {
+                Ok(()) => RoomMessageEventContent::text_plain(format!(
+                    "Bot {app_id} deleted successfully. Its virtual user was kept (the user record was not removed)."
+                )),
+                Err(e) => RoomMessageEventContent::text_plain(format!("Failed to delete bot: {e}")),
+            }
+            .into(),
+            AdminCommand::RotateBotKey { app_id } => {
+                match services().bots.rotate_api_key(&app_id) {
+                    Ok((bot, api_key)) => RoomMessageEventContent::text_plain(format!(
+                        "API key rotated successfully for bot {}.\n\
+                         user_id: {}\n\
+                         api_key: {}\n\
+                         \n\
+                         IMPORTANT: The old API key is invalidated immediately. The new API key is shown only once and cannot be retrieved again. Save it securely now.",
+                        bot.app_id, bot.user_id, api_key,
+                    )),
+                    Err(e) => RoomMessageEventContent::text_plain(format!(
+                        "Failed to rotate API key for bot {app_id}: {e}"
+                    )),
+                }
+                .into()
+            }
+            AdminCommand::SetBotAutoAcceptInvites {
+                app_id,
+                auto_accept_invites,
+            } => match services()
+                .bots
+                .update_bot(&app_id, None, Some(auto_accept_invites), None)
+            {
+                Ok(bot) => RoomMessageEventContent::text_plain(format!(
+                    "Bot {} auto_accept_invites is now: {}",
+                    bot.app_id, bot.auto_accept_invites
+                )),
+                Err(e) => RoomMessageEventContent::text_plain(format!(
+                    "Failed to update bot {app_id}: {e}"
+                )),
+            }
+            .into(),
+            AdminCommand::BotInvites { app_id } => {
+                match services().bots.pending_invites(&app_id).await {
+                    Ok(invites) => {
+                        if invites.is_empty() {
+                            RoomMessageEventContent::text_plain(format!(
+                                "Bot {app_id} has no pending room invites."
+                            ))
+                        } else {
+                            let mut output =
+                                format!("Pending invites for bot {app_id} ({}):\n", invites.len());
+                            for room_id in invites {
+                                output.push_str(&format!("- {room_id}\n"));
+                            }
+                            RoomMessageEventContent::text_plain(output)
+                        }
+                    }
+                    Err(e) => RoomMessageEventContent::text_plain(format!(
+                        "Failed to list pending invites for bot {app_id}: {e}"
+                    )),
+                }
+                .into()
+            }
+            AdminCommand::AcceptBotInvite { app_id, room_id } => {
+                match services().bots.accept_invite(&app_id, &room_id).await {
+                    Ok(()) => RoomMessageEventContent::text_plain(format!(
+                        "Bot {app_id} accepted the invite to {room_id}."
+                    )),
+                    Err(e) => RoomMessageEventContent::text_plain(format!(
+                        "Failed to accept invite {room_id} for bot {app_id}: {e}"
+                    )),
+                }
+                .into()
+            }
+            AdminCommand::RejectBotInvite { app_id, room_id } => {
+                match services().bots.reject_invite(&app_id, &room_id).await {
+                    Ok(()) => RoomMessageEventContent::text_plain(format!(
+                        "Bot {app_id} rejected the invite to {room_id}."
+                    )),
+                    Err(e) => RoomMessageEventContent::text_plain(format!(
+                        "Failed to reject invite {room_id} for bot {app_id}: {e}"
+                    )),
+                }
+                .into()
+            }
         };
 
         Ok(reply_message_content)
@@ -2237,5 +2443,246 @@ mod test {
         assert!(error.contains("Usage:"));
         assert!(error.contains("Commands:"));
         assert!(error.contains("Options:"));
+    }
+
+    // 通过真实的 shell_words + 下划线兼容解析路径解析管理员命令
+    fn parse_command(input: &str) -> std::result::Result<AdminCommand, String> {
+        Service::build().parse_admin_command(input)
+    }
+
+    #[test]
+    fn parse_create_bot_defaults() {
+        let command = parse_command("@conduit:server.name: create-bot \"My Bot\"").unwrap();
+        match command {
+            AdminCommand::CreateBot {
+                name,
+                auto_accept_invites,
+            } => {
+                assert_eq!(name, "My Bot");
+                // 缺省时保持 None，由处理逻辑按 true 处理
+                assert_eq!(auto_accept_invites, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_create_bot_underscore_alias() {
+        let command = parse_command("@conduit:server.name: create_bot helper").unwrap();
+        match command {
+            AdminCommand::CreateBot {
+                name,
+                auto_accept_invites,
+            } => {
+                assert_eq!(name, "helper");
+                assert_eq!(auto_accept_invites, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_create_bot_auto_accept_values() {
+        let true_command = parse_command(
+            "@conduit:server.name: create-bot helper --auto-accept-invites true",
+        )
+        .unwrap();
+        assert!(matches!(
+            true_command,
+            AdminCommand::CreateBot {
+                auto_accept_invites: Some(true),
+                ..
+            }
+        ));
+
+        let false_command = parse_command(
+            "@conduit:server.name: create-bot helper --auto-accept-invites false",
+        )
+        .unwrap();
+        assert!(matches!(
+            false_command,
+            AdminCommand::CreateBot {
+                auto_accept_invites: Some(false),
+                ..
+            }
+        ));
+
+        // 裸 flag 默认等价于 true
+        let bare_command =
+            parse_command("@conduit:server.name: create-bot helper --auto-accept-invites")
+                .unwrap();
+        assert!(matches!(
+            bare_command,
+            AdminCommand::CreateBot {
+                auto_accept_invites: Some(true),
+                ..
+            }
+        ));
+
+        // 等号形式也受支持
+        let equals_command = parse_command(
+            "@conduit:server.name: create-bot helper --auto-accept-invites=false",
+        )
+        .unwrap();
+        assert!(matches!(
+            equals_command,
+            AdminCommand::CreateBot {
+                auto_accept_invites: Some(false),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_create_bot_invalid_auto_accept() {
+        assert!(parse_command(
+            "@conduit:server.name: create-bot helper --auto-accept-invites maybe"
+        )
+        .is_err());
+        assert!(
+            parse_command("@conduit:server.name: create-bot helper --auto-accept-invites 1")
+                .is_err()
+        );
+        // 缺少名称
+        assert!(parse_command("@conduit:server.name: create-bot").is_err());
+    }
+
+    #[test]
+    fn parse_list_bots() {
+        assert!(matches!(
+            parse_command("@conduit:server.name: list-bots").unwrap(),
+            AdminCommand::ListBots
+        ));
+        // 下划线命令名兼容
+        assert!(matches!(
+            parse_command("@conduit:server.name: list_bots").unwrap(),
+            AdminCommand::ListBots
+        ));
+    }
+
+    #[test]
+    fn parse_delete_bot_and_rotate_key() {
+        match parse_command("@conduit:server.name: delete-bot 123456789012").unwrap() {
+            AdminCommand::DeleteBot { app_id } => assert_eq!(app_id, "123456789012"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command("@conduit:server.name: delete_bot 123456789012").unwrap() {
+            AdminCommand::DeleteBot { app_id } => assert_eq!(app_id, "123456789012"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command("@conduit:server.name: rotate-bot-key 123456789012").unwrap() {
+            AdminCommand::RotateBotKey { app_id } => assert_eq!(app_id, "123456789012"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command("@conduit:server.name: rotate_bot_key 123456789012").unwrap() {
+            AdminCommand::RotateBotKey { app_id } => assert_eq!(app_id, "123456789012"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_set_bot_auto_accept_invites() {
+        match parse_command(
+            "@conduit:server.name: set-bot-auto-accept-invites 123456789012 false",
+        )
+        .unwrap()
+        {
+            AdminCommand::SetBotAutoAcceptInvites {
+                app_id,
+                auto_accept_invites,
+            } => {
+                assert_eq!(app_id, "123456789012");
+                assert!(!auto_accept_invites);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command(
+            "@conduit:server.name: set_bot_auto_accept_invites 123456789012 true",
+        )
+        .unwrap()
+        {
+            AdminCommand::SetBotAutoAcceptInvites {
+                app_id,
+                auto_accept_invites,
+            } => {
+                assert_eq!(app_id, "123456789012");
+                assert!(auto_accept_invites);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_command(
+            "@conduit:server.name: set-bot-auto-accept-invites 123456789012 maybe"
+        )
+        .is_err());
+        // 缺少 bool 参数
+        assert!(
+            parse_command("@conduit:server.name: set-bot-auto-accept-invites 123456789012")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_bot_invite_commands() {
+        match parse_command("@conduit:server.name: bot-invites 123456789012").unwrap() {
+            AdminCommand::BotInvites { app_id } => assert_eq!(app_id, "123456789012"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command("@conduit:server.name: bot_invites 123456789012").unwrap() {
+            AdminCommand::BotInvites { app_id } => assert_eq!(app_id, "123456789012"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command(
+            "@conduit:server.name: accept-bot-invite 123456789012 !room:example.com",
+        )
+        .unwrap()
+        {
+            AdminCommand::AcceptBotInvite { app_id, room_id } => {
+                assert_eq!(app_id, "123456789012");
+                assert_eq!(room_id.as_str(), "!room:example.com");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command(
+            "@conduit:server.name: accept_bot_invite 123456789012 !room:example.com",
+        )
+        .unwrap()
+        {
+            AdminCommand::AcceptBotInvite { app_id, room_id } => {
+                assert_eq!(app_id, "123456789012");
+                assert_eq!(room_id.as_str(), "!room:example.com");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command(
+            "@conduit:server.name: reject-bot-invite 123456789012 !room:example.org",
+        )
+        .unwrap()
+        {
+            AdminCommand::RejectBotInvite { app_id, room_id } => {
+                assert_eq!(app_id, "123456789012");
+                assert_eq!(room_id.as_str(), "!room:example.org");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command(
+            "@conduit:server.name: reject_bot_invite 123456789012 !room:example.org",
+        )
+        .unwrap()
+        {
+            AdminCommand::RejectBotInvite { app_id, room_id } => {
+                assert_eq!(app_id, "123456789012");
+                assert_eq!(room_id.as_str(), "!room:example.org");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // 非法 room_id 报错
+        assert!(
+            parse_command("@conduit:server.name: accept-bot-invite 123456789012 not-a-room")
+                .is_err()
+        );
+        assert!(
+            parse_command("@conduit:server.name: reject-bot-invite 123456789012 not-a-room")
+                .is_err()
+        );
     }
 }

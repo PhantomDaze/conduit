@@ -7,7 +7,7 @@ use tracing::warn;
 use crate::{Error, Result, services};
 use ruma::{
     OwnedRoomAliasId, OwnedRoomId, RoomAliasId, RoomId, UserId,
-    api::{appservice, client::alias::get_alias, error::ErrorKind, federation},
+    api::{client::alias::get_alias, error::ErrorKind, federation},
     events::StateEventType,
 };
 
@@ -107,37 +107,26 @@ impl Service {
             return Ok(get_alias::v3::Response::new(response.room_id, servers));
         }
 
-        let mut room_id = None;
-        match services().rooms.alias.resolve_local_alias(&room_alias)? {
-            Some(r) => room_id = Some(r),
-            None => {
-                for appservice in services().appservice.read().await.values() {
-                    if appservice.aliases.is_match(room_alias.as_str())
-                        && matches!(
-                            services()
-                                .sending
-                                .send_appservice_request(
-                                    appservice.registration.clone(),
-                                    appservice::query::query_room_alias::v1::Request {
-                                        room_alias: room_alias.clone(),
-                                    },
-                                )
-                                .await,
-                            Ok(Some(_opt_result))
-                        )
-                    {
-                        room_id =
-                            Some(self.resolve_local_alias(&room_alias)?.ok_or_else(|| {
-                                warn!(id = appservice.registration.id, alias = room_alias.to_string(), "Appservice claimed to create room for alias, but the alias could not be resolved.");
-                                Error::BadServerResponse(
-                                    "Appservice lied to us. Room does not exist.",
-                                )
-                            })?);
-                        break;
-                    }
-                }
+        let mut room_id = self.resolve_local_alias(&room_alias)?;
+        if room_id.is_none() {
+            // 询问匹配 aliases 命名空间的 appservice；单个 AS 的网络/404 错误会被忽略
+            if services()
+                .appservice
+                .query_room_alias_exists(&room_alias)
+                .await?
+            {
+                // 即使 appservice 声称存在，也必须能在本地解析到该别名
+                room_id = Some(self.resolve_local_alias(&room_alias)?.ok_or_else(|| {
+                    warn!(
+                        alias = room_alias.to_string(),
+                        "Appservice claimed to create room for alias, but the alias could not be resolved."
+                    );
+                    Error::BadServerResponse(
+                        "Appservice lied to us. Room does not exist.",
+                    )
+                })?);
             }
-        };
+        }
 
         let room_id = match room_id {
             Some(room_id) => room_id,

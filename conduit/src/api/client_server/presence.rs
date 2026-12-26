@@ -1,6 +1,7 @@
 use crate::{Error, Result, Ruma, services, utils};
 use ruma::{
     api::{
+        appservice::event::push_events::v1::EphemeralData,
         client::presence::{get_presence, set_presence},
         error::ErrorKind,
     },
@@ -18,29 +19,46 @@ pub async fn set_presence_route(
 
     let profile = services().users.profile(sender_user)?;
 
-    for room_id in services().rooms.state_cache.rooms_joined(sender_user) {
-        let room_id = room_id?;
+    let presence_event = ruma::events::presence::PresenceEvent {
+        content: ruma::events::presence::PresenceEventContent {
+            avatar_url: profile.get_static::<AvatarUrl>().ok().flatten(),
+            currently_active: None,
+            displayname: profile.get_static::<DisplayName>().ok().flatten(),
+            last_active_ago: Some(
+                utils::millis_since_unix_epoch()
+                    .try_into()
+                    .expect("time is valid"),
+            ),
+            presence: body.presence.clone(),
+            status_msg: body.status_msg.clone(),
+        },
+        sender: sender_user.clone(),
+    };
 
+    let room_ids = services()
+        .rooms
+        .state_cache
+        .rooms_joined(sender_user)
+        .collect::<Result<Vec<_>>>()?;
+
+    for room_id in &room_ids {
+        // Conduit 的 presence 本身未持久化，这里仅更新房间 EDU。
         services().rooms.edus.presence.update_presence(
             sender_user,
-            &room_id,
-            ruma::events::presence::PresenceEvent {
-                content: ruma::events::presence::PresenceEventContent {
-                    avatar_url: profile.get_static::<AvatarUrl>().ok().flatten(),
-                    currently_active: None,
-                    displayname: profile.get_static::<DisplayName>().ok().flatten(),
-                    last_active_ago: Some(
-                        utils::millis_since_unix_epoch()
-                            .try_into()
-                            .expect("time is valid"),
-                    ),
-                    presence: body.presence.clone(),
-                    status_msg: body.status_msg.clone(),
-                },
-                sender: sender_user.clone(),
-            },
+            room_id,
+            presence_event.clone(),
         )?;
     }
+
+    // 每个感兴趣的 appservice 只入队一次，而不是按房间重复入队；
+    // 没有已加入房间时仍按 users 命名空间/sender_localpart 匹配推送。
+    let ephemeral = EphemeralData::Presence(presence_event);
+    let serialized =
+        serde_json::to_vec(&ephemeral).expect("presence event can be serialized");
+    services()
+        .sending
+        .send_presence_to_appservices(sender_user, &room_ids, serialized)
+        .await?;
 
     Ok(set_presence::v3::Response {})
 }

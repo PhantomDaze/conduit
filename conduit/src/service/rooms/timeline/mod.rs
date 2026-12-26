@@ -469,14 +469,31 @@ impl Service {
                     // database reset or switching server implementations, which means we probably
                     // shouldn't be joining automatically anyways, since it may surprise users to
                     // suddenly join rooms which clients didn't even show as being knocked on before.
+                    let membership = content.membership;
+
                     services().rooms.state_cache.update_membership(
                         &pdu.room_id(),
                         &target_user_id,
-                        content.membership,
+                        membership.clone(),
                         &pdu.sender,
                         stripped_state,
                         true,
                     )?;
+
+                    // 邀请事件可能发给本地 bot：触发自动接受或保留为待处理邀请。
+                    // 这里的失败只 warn，不阻断事件处理主流程。
+                    if membership == MembershipState::Invite
+                        && let Err(e) = services().bots.on_membership_invite(
+                            &target_user_id,
+                            &pdu.room_id(),
+                            membership,
+                        )
+                    {
+                        warn!(
+                            "Failed to handle bot invite for {target_user_id} in {}: {e}",
+                            pdu.room_id()
+                        );
+                    }
                 }
             }
             TimelineEventType::RoomMessage => {
@@ -515,7 +532,7 @@ impl Service {
                             .state_cache
                             .is_joined(server_user, &admin_room)?
                     {
-                        services().admin.process_message(body);
+                        services().admin.process_message(body, pdu.sender.clone());
                     }
                 }
             }
@@ -653,6 +670,10 @@ impl Service {
                     .send_pdu_appservice(appservice.registration.id.clone(), pdu_id.clone())?;
             }
         }
+
+        // OneBot V12 事件挂接：仅做非阻塞入队，由独立 dispatcher 转换并推送；
+        // 不在这里 await，避免在持有房间 state_lock 时引入死锁或阻塞主流程。
+        services().onebot.on_pdu(pdu);
 
         Ok(pdu_id)
     }

@@ -27,4 +27,11 @@ pub trait Data: Send + Sync {
     fn mark_as_active(&self, events: &[(SendingEventType, Vec<u8>)]) -> Result<()>;
     fn set_latest_educount(&self, server_name: &ServerName, educount: u64) -> Result<()>;
     fn get_latest_educount(&self, server_name: &ServerName) -> Result<u64>;
+
+    /// 获取某个 appservice 已成功推送到的 EDU/事件计数 watermark。
+    fn get_appservice_educount(&self, appservice_id: &str) -> Result<u64>;
+    /// 设置某个 appservice 的 EDU/事件计数 watermark。
+    fn set_appservice_educount(&self, appservice_id: &str, educount: u64) -> Result<()>;
+    /// 移除某个 appservice 的 EDU/事件计数 watermark。
+    fn remove_appservice_educount(&self, appservice_id: &str) -> Result<()>;
 }

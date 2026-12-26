@@ -87,7 +87,7 @@ pub async fn sync_events_route(
         return Err(RumaResponse(UiaaResponse::MatrixError(RumaError {
             body: ErrorBody::Standard(StandardErrorBody {
                 kind: ErrorKind::MissingParam,
-                message: "Missing associated device (i.e. is appservice)".to_owned(),
+                message: utils::error::MISSING_DEVICE_ID_ASSERTION.to_owned(),
             }),
             status_code: StatusCode::BAD_REQUEST,
         })));
@@ -1315,7 +1315,7 @@ pub async fn sync_events_v5_route(
         return Err(RumaResponse(UiaaResponse::MatrixError(RumaError {
             body: ErrorBody::Standard(StandardErrorBody {
                 kind: ErrorKind::MissingParam,
-                message: "Missing associated device (i.e. is appservice)".to_owned(),
+                message: utils::error::MISSING_DEVICE_ID_ASSERTION.to_owned(),
             }),
             status_code: StatusCode::BAD_REQUEST,
         })));

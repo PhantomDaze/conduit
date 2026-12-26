@@ -138,7 +138,7 @@ pub async fn get_message_events_route(
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
             ErrorKind::MissingParam,
-            "Missing associated device (i.e. is appservice)",
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 

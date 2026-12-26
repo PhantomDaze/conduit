@@ -129,6 +129,22 @@ pub async fn login_route(body: Ruma<login::v3::Request>) -> Result<login::v3::Re
                     ));
                 }
 
+                // 避免对不存在/非本地用户调用 create_device 触发 panic
+                if user_id.server_name() != services().globals.server_name()
+                    || !services().users.exists(&user_id)?
+                {
+                    return Err(Error::BadRequest(
+                        ErrorKind::Forbidden,
+                        "User does not exist.",
+                    ));
+                }
+                if services().users.is_deactivated(&user_id)? {
+                    return Err(Error::BadRequest(
+                        ErrorKind::UserDeactivated,
+                        "The user has been deactivated",
+                    ));
+                }
+
                 user_id
             } else {
                 return Err(Error::BadRequest(
@@ -159,6 +175,33 @@ pub async fn login_route(body: Ruma<login::v3::Request>) -> Result<login::v3::Re
                     return Err(Error::BadRequest(
                         ErrorKind::Exclusive,
                         "User is not in namespace.",
+                    ));
+                }
+
+                // 应用服务只能为其已在本服务器注册的命名空间用户登录；
+                // 未注册或非本地用户必须在 create_device 之前返回明确错误。
+                if user_id.server_name() != services().globals.server_name()
+                    || !services().users.exists(&user_id)?
+                {
+                    return Err(Error::BadRequest(
+                        ErrorKind::Forbidden,
+                        "User does not exist.",
+                    ));
+                }
+                if services()
+                    .appservice
+                    .is_exclusive_user_id_for_other(&user_id, &info.registration.id)
+                    .await
+                {
+                    return Err(Error::BadRequest(
+                        ErrorKind::Exclusive,
+                        "User id reserved by appservice.",
+                    ));
+                }
+                if services().users.is_deactivated(&user_id)? {
+                    return Err(Error::BadRequest(
+                        ErrorKind::UserDeactivated,
+                        "The user has been deactivated",
                     ));
                 }
             } else {
@@ -239,8 +282,8 @@ pub async fn logout_route(body: Ruma<logout::v3::Request>) -> Result<logout::v3:
 
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
-            ErrorKind::MissingToken,
-            "Missing associated device (i.e. is appservice)",
+            ErrorKind::MissingParam,
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 

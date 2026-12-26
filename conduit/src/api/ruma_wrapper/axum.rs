@@ -17,7 +17,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use conduit_config::IpAddrDetection;
 use http::{Request, StatusCode, request::Parts};
 use ruma::{
-    CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedServerName, UserId,
+    CanonicalJsonValue, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedServerName, UserId,
     api::{
         IncomingRequestExt, OutgoingResponseExt,
         auth_scheme::{
@@ -215,6 +215,82 @@ async fn unknown_access_token(ip_addr: Option<IpAddr>) -> Error {
     )
 }
 
+/// appservice（MSC3202）身份断言查询参数：`?user_id=...&device_id=...`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedIdentityQuery {
+    /// 已校验格式的用户 ID 字符串；未提供时为 `None`，由调用方回退到 sender_localpart。
+    pub user_id: Option<String>,
+    /// 已校验格式的设备 ID 字符串；未提供时为 `None`。
+    pub device_id: Option<String>,
+}
+
+/// 校验 appservice 身份断言中的 `device_id` 格式。
+///
+/// Matrix 设备 ID 是不透明字符串；按文档与规范要求，这里允许非空、长度 ≤ 255 的
+/// 任意 ASCII 可打印非空白字符（0x21..=0x7E），不额外限制为 unreserved 字符集。
+fn is_valid_identity_device_id(device_id: &str) -> bool {
+    !device_id.is_empty()
+        && device_id.len() <= 255
+        && device_id.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// 解析并校验 appservice 的身份断言查询参数（MSC3202）。
+///
+/// 该函数不依赖全局 `services()`，便于单元测试。
+pub fn parse_appservice_identity_query(query: &str) -> Result<ParsedIdentityQuery, Error> {
+    /// 区分“参数缺失”与“参数存在但为空字符串”：
+    /// `serde_html_form` 对 `Option<T>` 会把空值反序列化为 `None`，这里改为仅在
+    /// 键不存在时使用默认值 `None`，存在时总是反序列化为 `Some(String)`。
+    fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    struct QueryParams {
+        #[serde(default, deserialize_with = "deserialize_present_string")]
+        user_id: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_present_string")]
+        device_id: Option<String>,
+    }
+
+    let query_params: QueryParams = serde_html_form::from_str(query).map_err(|e| {
+        error!(%query, "Failed to deserialize query parameters: {}", e);
+        Error::BadRequest(ErrorKind::Unknown, "Failed to read query parameters")
+    })?;
+
+    let user_id = match query_params.user_id {
+        Some(user_id) => {
+            UserId::parse(&user_id).map_err(|_| {
+                Error::BadRequest(ErrorKind::InvalidUsername, "Username is invalid.")
+            })?;
+            Some(user_id)
+        }
+        None => None,
+    };
+
+    let device_id = match query_params.device_id {
+        Some(device_id) if device_id.is_empty() => {
+            return Err(Error::BadRequest(
+                ErrorKind::InvalidParam,
+                "device_id must not be empty",
+            ));
+        }
+        Some(device_id) if !is_valid_identity_device_id(&device_id) => {
+            return Err(Error::BadRequest(
+                ErrorKind::InvalidParam,
+                "device_id is invalid",
+            ));
+        }
+        Some(device_id) => Some(device_id),
+        None => None,
+    };
+
+    Ok(ParsedIdentityQuery { user_id, device_id })
+}
+
 impl SupportedAuthScheme for AccessToken {
     type SenderInfo = UserOrAppserviceInfo;
 
@@ -237,28 +313,13 @@ impl SupportedAuthScheme for AccessToken {
         }
 
         if let Some(info) = services().appservice.find_from_token(&extracted_auth).await {
-            #[derive(Deserialize)]
-            struct QueryParams {
-                user_id: Option<String>,
-                // TODO: device ID assertion
-                #[allow(dead_code)]
-                device_id: Option<String>,
-            }
-
             let query = parts.uri.query().unwrap_or_default();
-            let query_params: QueryParams = match serde_html_form::from_str(query) {
-                Ok(params) => params,
-                Err(e) => {
-                    error!(%query, "Failed to deserialize query parameters: {}", e);
-                    return Err(Error::BadRequest(
-                        ErrorKind::Unknown,
-                        "Failed to read query parameters",
-                    ));
-                }
-            };
+            let ParsedIdentityQuery {
+                user_id,
+                device_id,
+            } = parse_appservice_identity_query(query)?;
 
-            let user_id = query_params
-                .user_id
+            let user_id = user_id
                 .map_or_else(
                     || {
                         UserId::parse_with_server_name(
@@ -279,11 +340,34 @@ impl SupportedAuthScheme for AccessToken {
                 ));
             }
 
-            if !services().users.exists(&user_id)? {
+            // 被伪装用户必须是本服务器上已存在的本地用户；数据库中可能有远程用户的
+            // 占位记录，因此仅调用 users.exists 不足以排除远程 user_id。
+            if user_id.server_name() != services().globals.server_name()
+                || !services().users.exists(&user_id)?
+            {
                 return Err(Error::BadRequest(
                     ErrorKind::Forbidden,
                     "User does not exist.",
                 ));
+            };
+
+            // MSC3202：校验被断言的设备确实属于该用户，不自动创建设备
+            let device_id = if let Some(device_id) = device_id {
+                let device_id: OwnedDeviceId = device_id.into();
+                if services()
+                    .users
+                    .get_device_metadata(&user_id, &device_id)?
+                    .is_none()
+                {
+                    return Err(Error::CustomMatrix {
+                        status: StatusCode::BAD_REQUEST,
+                        errcode: "M_UNKNOWN_DEVICE",
+                        message: "Unknown device",
+                    });
+                }
+                Some(device_id)
+            } else {
+                None
             };
 
             Ok((
@@ -293,8 +377,7 @@ impl SupportedAuthScheme for AccessToken {
                 json_body,
                 Some(Self::SenderInfo {
                     user_id,
-                    // TODO: device ID assertion
-                    device_id: None,
+                    device_id,
                     appservice_info: Some(info),
                 }),
             ))
@@ -547,6 +630,113 @@ impl<T: OutgoingResponseExt> IntoResponse for RumaResponse<T> {
         match self.0.try_into_http_response::<BytesMut>() {
             Ok(res) => res.map(BytesMut::freeze).map(Body::from).into_response(),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_query_defaults_to_none() {
+        let parsed = parse_appservice_identity_query("").unwrap();
+        assert_eq!(parsed.user_id, None);
+        assert_eq!(parsed.device_id, None);
+
+        let parsed = parse_appservice_identity_query("foo=bar&access_token=secret").unwrap();
+        assert_eq!(parsed.user_id, None);
+        assert_eq!(parsed.device_id, None);
+    }
+
+    #[test]
+    fn identity_query_parses_user_id_and_device_id() {
+        let parsed =
+            parse_appservice_identity_query("user_id=@alice:example.org&device_id=DEVICE").unwrap();
+        assert_eq!(parsed.user_id.as_deref(), Some("@alice:example.org"));
+        assert_eq!(parsed.device_id.as_deref(), Some("DEVICE"));
+
+        let parsed = parse_appservice_identity_query("device_id=web-1").unwrap();
+        assert_eq!(parsed.user_id, None);
+        assert_eq!(parsed.device_id.as_deref(), Some("web-1"));
+    }
+
+    #[test]
+    fn identity_query_decodes_percent_encoding() {
+        let parsed = parse_appservice_identity_query(
+            "access_token=secret&user_id=%40alice%3Aexample.org&device_id=DEV%2D1",
+        )
+        .unwrap();
+        assert_eq!(parsed.user_id.as_deref(), Some("@alice:example.org"));
+        assert_eq!(parsed.device_id.as_deref(), Some("DEV-1"));
+    }
+
+    #[test]
+    fn identity_query_rejects_empty_device_id() {
+        let err = parse_appservice_identity_query("device_id=").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BadRequest(ErrorKind::InvalidParam, "device_id must not be empty")
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn identity_query_accepts_ascii_graphic_device_ids() {
+        for (query, expected) in [
+            ("device_id=phone%3A1", "phone:1"),
+            ("device_id=A%2BB%2FC%3D", "A+B/C="),
+            ("device_id=dev!1", "dev!1"),
+            ("device_id=~web-1.2_3", "~web-1.2_3"),
+        ] {
+            let parsed = parse_appservice_identity_query(query).unwrap();
+            assert_eq!(parsed.device_id.as_deref(), Some(expected), "query: {query}");
+        }
+    }
+
+    #[test]
+    fn identity_query_rejects_invalid_device_id_format() {
+        for query in [
+            "device_id=bad%20id",
+            "device_id=bad%00id",
+            "device_id=bad%09id",
+            "device_id=bad%7Fid",
+            "device_id=%C3%A9",
+        ] {
+            let err = parse_appservice_identity_query(query).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::BadRequest(ErrorKind::InvalidParam, "device_id is invalid")
+                ),
+                "unexpected error for {query}: {err:?}"
+            );
+        }
+
+        let too_long = format!("device_id={}", "a".repeat(256));
+        let err = parse_appservice_identity_query(&too_long).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::BadRequest(ErrorKind::InvalidParam, "device_id is invalid")
+            ),
+            "unexpected error for overlong device_id: {err:?}"
+        );
+    }
+
+    #[test]
+    fn identity_query_rejects_invalid_user_id() {
+        for query in ["user_id=alice", "user_id="] {
+            let err = parse_appservice_identity_query(query).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::BadRequest(ErrorKind::InvalidUsername, "Username is invalid.")
+                ),
+                "unexpected error for {query}: {err:?}"
+            );
         }
     }
 }

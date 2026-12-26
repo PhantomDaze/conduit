@@ -65,7 +65,13 @@ pub async fn get_register_available_route(
         ));
     }
 
-    // TODO add check for appservice namespaces
+    // 检查是否被 appservice 独有命名空间保留
+    if services().appservice.is_exclusive_user_id(&user_id).await {
+        return Err(Error::BadRequest(
+            ErrorKind::Exclusive,
+            "User id reserved by appservice.",
+        ));
+    }
 
     // If no if check is true we have an username that's available to be used.
     Ok(get_username_availability::v3::Response { available: true })
@@ -94,6 +100,8 @@ pub async fn register_route(body: Ruma<register::v3::Request>) -> Result<registe
     }
 
     let is_guest = body.kind == RegistrationKind::Guest;
+    let is_appservice_registration =
+        body.body.login_type == Some(LoginType::ApplicationService);
 
     let user_id = match (&body.username, is_guest) {
         (Some(username), false) => {
@@ -130,7 +138,7 @@ pub async fn register_route(body: Ruma<register::v3::Request>) -> Result<registe
         },
     };
 
-    if body.body.login_type == Some(LoginType::ApplicationService) {
+    if is_appservice_registration {
         if let OptionalAuthSenderInfo::Some(info) = &body.sender {
             if !info.is_user_match(&user_id) {
                 return Err(Error::BadRequest(
@@ -138,10 +146,30 @@ pub async fn register_route(body: Ruma<register::v3::Request>) -> Result<registe
                     "User is not in namespace.",
                 ));
             }
+
+            // 不允许应用服务在他人的独占 users 命名空间内创建用户
+            if services()
+                .appservice
+                .is_exclusive_user_id_for_other(&user_id, &info.registration.id)
+                .await
+            {
+                return Err(Error::BadRequest(
+                    ErrorKind::Exclusive,
+                    "User id reserved by appservice.",
+                ));
+            }
         } else {
             return Err(Error::BadRequest(
                 ErrorKind::MissingToken,
                 "Missing appservice token.",
+            ));
+        }
+
+        // MSC3202：appservice 注册时必须设置 inhibit_login，避免返回访问 token
+        if !body.inhibit_login {
+            return Err(Error::BadRequest(
+                ErrorKind::AppserviceLoginUnsupported,
+                "Application service registration requires inhibit_login to be true.",
             ));
         }
     } else if services().appservice.is_exclusive_user_id(&user_id).await {
@@ -210,12 +238,18 @@ pub async fn register_route(body: Ruma<register::v3::Request>) -> Result<registe
 
     let password = if is_guest {
         None
+    } else if is_appservice_registration
+        && body.password.as_deref().is_none_or(str::is_empty)
+    {
+        // 无密码的应用服务用户不能存为空字符串（空密码被用作“已停用”标记），
+        // 生成随机不可知密码并在创建后立即丢弃，避免 whoami 误报访客或停用后可重新登录。
+        Some(utils::random_string(48))
     } else {
-        body.password.as_deref()
+        body.password.clone()
     };
 
     // Create user
-    services().users.create(&user_id, password)?;
+    services().users.create(&user_id, password.as_deref())?;
 
     // Default to pretty displayname
     let mut displayname = user_id.localpart().to_owned();
@@ -348,7 +382,7 @@ pub async fn change_password_route(
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
             ErrorKind::MissingParam,
-            "Missing associated device (i.e. is appservice)",
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 
@@ -461,7 +495,7 @@ pub async fn deactivate_route(
     let Some(sender_device) = sender_device else {
         return Err(Error::BadRequest(
             ErrorKind::MissingParam,
-            "Missing associated device (i.e. is appservice)",
+            utils::error::MISSING_DEVICE_ID_ASSERTION,
         ));
     };
 

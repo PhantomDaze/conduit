@@ -220,6 +220,12 @@ impl Service {
         self.db.appservice_in_room(room_id, appservice)
     }
 
+    /// 清理指定 appservice 在所有房间的成员缓存条目。
+    #[tracing::instrument(skip(self))]
+    pub fn clear_appservice_cache(&self, appservice_id: &str) -> Result<()> {
+        self.db.clear_appservice_cache(appservice_id)
+    }
+
     /// Makes a user forget a room.
     #[tracing::instrument(skip(self))]
     pub fn forget(&self, room_id: &RoomId, user_id: &UserId) -> Result<()> {

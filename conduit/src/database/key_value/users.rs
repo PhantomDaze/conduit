@@ -239,12 +239,34 @@ impl service::users::Data for KeyValueDatabase {
             self.todeviceid_events.remove(&key)?;
         }
 
-        // TODO: Remove onetimekeys
+        // 删除该设备的一次性密钥（key 形如 user\xffdevice\xffkeyid）
+        let mut onetimekey_prefix = userdeviceid.clone();
+        onetimekey_prefix.push(0xff);
+        for (key, _) in self
+            .onetimekeyid_onetimekeys
+            .scan_prefix(onetimekey_prefix)
+        {
+            self.onetimekeyid_onetimekeys.remove(&key)?;
+        }
+
+        // 删除该设备的 device_keys，但保留可能恰好使用相同 key 的交叉签名密钥
+        if let Some(bytes) = self.keyid_key.get(&userdeviceid)? {
+            let is_device_key = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| value.get("device_id").cloned())
+                .is_some();
+            if is_device_key {
+                self.keyid_key.remove(&userdeviceid)?;
+            }
+        }
 
         self.userid_devicelistversion
             .increment(user_id.as_bytes())?;
 
         self.userdeviceid_metadata.remove(&userdeviceid)?;
+
+        // 通知其他客户端与应用服务该用户的设备列表已变化
+        self.mark_device_key_update(user_id)?;
 
         Ok(())
     }
@@ -395,6 +417,9 @@ impl service::users::Data for KeyValueDatabase {
         userdeviceid.extend_from_slice(device_id.as_bytes());
 
         let mut counts = BTreeMap::new();
+
+        // 追加分隔符，避免设备 ID 互为前缀（如 bot 与 bot2）时计数串扰
+        userdeviceid.push(0xff);
 
         for algorithm in
             self.onetimekeyid_onetimekeys
@@ -616,6 +641,9 @@ impl service::users::Data for KeyValueDatabase {
     }
 
     fn mark_device_key_update(&self, user_id: &UserId) -> Result<()> {
+        // 与 appservice 事务计算 device_lists watermark 共用同一把锁，
+        // 防止“已读取 current_count 但 keychange 记录尚未插入”的丢变更竞态。
+        let _device_list_guard = services().sending.lock_device_list_updates();
         let count = services().globals.next_count()?.to_be_bytes();
         for room_id in services()
             .rooms
