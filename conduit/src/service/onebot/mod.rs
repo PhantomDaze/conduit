@@ -5,8 +5,10 @@
 //! - 每个 bot 可有多条并发 WS 连接，事件推送走有界队列，慢连接会被断开；
 //! - 不向 OneBot 客户端暴露 Matrix access token，所有动作均以 bot 虚拟用户身份调用内部服务。
 //!
-//! E2EE 限制：Conduit 无法为 bot 解密 Megolm 事件，因此不会推送 `m.room.encrypted`
-//! 内容事件，向加密房间 `send_message` 会返回 OneBot 平台错误。
+//! E2EE：Conduit 本身不解密 Megolm；明文 `m.room.encrypted` PDU 仍不推送。
+//! 配置 `[global.e2ee_bridge]` 后，桥接服务回调的解密 `m.room.message` 会以
+//! [`EventInput::Decrypted`] 进入同一 dispatcher 并推送事件；v1 仅支持文本类消息，
+//! 加密媒体接收为占位文本，发送加密媒体会被拒绝。
 
 pub mod actions;
 pub mod classify;
@@ -18,32 +20,105 @@ pub mod protocol;
 pub mod state;
 
 use std::sync::{
-    Arc,
+    Arc, Mutex as StdMutex,
     atomic::{AtomicU64, Ordering},
 };
 
 use ruma::{
-    EventId, RoomId,
+    EventId, OwnedUserId, RoomId, UserId,
     events::{TimelineEventType, room::redaction::RoomRedactionEventContent},
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::{PduEvent, service::bots::BotRecord, services};
+use crate::{
+    PduEvent,
+    service::{
+        bots::BotRecord,
+        e2ee_bridge::{
+            BoundedEventDedup, DecryptedEvent, DecryptedEventKey, PushOutcome, QueueFull,
+            TargetedDecryptedEvent,
+        },
+    },
+    services,
+};
 
 use self::{
     classify::{classify_room, is_joined},
     connection::{ConnectionRegistry, MAX_CONNECTIONS_PER_BOT},
     convert::{
-        RoomKind, convert_edit_event, convert_member_notice, convert_message_event,
-        convert_reaction_notice, convert_redaction_notice, convert_space_child_notice,
+        RoomKind, convert_edit_event, convert_edit_event_from_bridge, convert_member_notice,
+        convert_message_event, convert_message_event_from_bridge, convert_reaction_notice,
+        convert_redaction_notice, convert_space_child_notice,
     },
     state::OneBotState,
 };
 
-/// 原始 PDU 分发队列容量。队列满时在 `on_pdu` 中丢弃并限频告警，绝不阻塞房间事件写入。
+/// 事件分发队列容量。队列满时在 `on_pdu` 中丢弃并限频告警，绝不阻塞房间事件写入。
 pub const DISPATCH_QUEUE_CAPACITY: usize = 4096;
+
+/// 桥接解密事件的有界去重容量。
+pub const DECRYPTED_EVENT_DEDUP_CAPACITY: usize = 4096;
+
+/// 进入 dispatcher 的事件来源。
+///
+/// 手写 `Debug` 不输出 PDU/解密事件的明文 `content`。
+#[derive(Clone)]
+pub enum EventInput {
+    /// 本地/联邦写入的原始 PDU（含明文事件与仍需过滤的 `m.room.encrypted`）。
+    Timeline(PduEvent),
+    /// E2EE 桥接服务回调的解密后事件（携带目标 bot 用户 ID）。
+    Decrypted(TargetedDecryptedEvent),
+}
+
+impl std::fmt::Debug for EventInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeline(pdu) => f
+                .debug_struct("Timeline")
+                .field("event_id", &pdu.event_id)
+                .field("room_id", &pdu.room_id)
+                .field("sender", &pdu.sender)
+                .field("kind", &pdu.kind)
+                .finish(),
+            Self::Decrypted(target) => f
+                .debug_struct("Decrypted")
+                .field("bot_user_id", &target.bot_user_id)
+                .field("event", &target.event)
+                .finish(),
+        }
+    }
+}
+
+impl EventInput {
+    /// 事件所属房间 ID。
+    pub fn room_id(&self) -> Option<&ruma::OwnedRoomId> {
+        match self {
+            Self::Timeline(pdu) => pdu.room_id.as_ref(),
+            Self::Decrypted(target) => Some(&target.event.room_id),
+        }
+    }
+
+    /// 解密来源事件绑定的目标 bot 用户 ID；原始 PDU 来源返回 `None`。
+    pub fn target_bot_user_id(&self) -> Option<&OwnedUserId> {
+        match self {
+            Self::Timeline(_) => None,
+            Self::Decrypted(target) => Some(&target.bot_user_id),
+        }
+    }
+}
+
+/// 判断一条事件输入是否应投递给指定 bot。
+///
+/// 原始 Timeline 事件仍按原行为广播给所有已加入房间的 bot；
+/// 桥接解密事件只投递给回调指定的目标 bot，避免同房间多 bot 互相收到明文。
+fn should_deliver_to_bot(input: &EventInput, bot_user_id: &UserId) -> bool {
+    match input.target_bot_user_id() {
+        Some(target) => target.as_str() == bot_user_id.as_str(),
+        None => true,
+    }
+}
 
 /// 事件分发服务。
 pub struct Service {
@@ -51,10 +126,12 @@ pub struct Service {
     pub registry: Arc<ConnectionRegistry>,
     /// 共享状态：事件环形缓冲、媒体访问缓存、下载令牌、分片上传会话、握手限流。
     pub state: Arc<OneBotState>,
-    /// 原始 PDU 入队端；dispatcher 任务持有接收端。
-    dispatcher_tx: mpsc::Sender<PduEvent>,
+    /// 事件入队端；dispatcher 任务持有接收端。
+    dispatcher_tx: mpsc::Sender<EventInput>,
     /// 队列满时丢弃的事件计数（仅用于限频日志）。
     dropped_events: AtomicU64,
+    /// 桥接解密事件的有界去重表（键为 `event_id + bot_user_id`，入队成功才记录）。
+    decrypted_dedup: StdMutex<BoundedEventDedup<DecryptedEventKey>>,
 }
 
 impl Service {
@@ -77,6 +154,9 @@ impl Service {
             state,
             dispatcher_tx,
             dropped_events: AtomicU64::new(0),
+            decrypted_dedup: StdMutex::new(BoundedEventDedup::new(
+                DECRYPTED_EVENT_DEDUP_CAPACITY,
+            )),
         }
     }
 
@@ -89,7 +169,11 @@ impl Service {
             return;
         }
 
-        if self.dispatcher_tx.try_send(pdu.clone()).is_err() {
+        if self
+            .dispatcher_tx
+            .try_send(EventInput::Timeline(pdu.clone()))
+            .is_err()
+        {
             let dropped = self.dropped_events.fetch_add(1, Ordering::Relaxed) + 1;
             if dropped == 1 || dropped.is_multiple_of(100) {
                 warn!(
@@ -98,6 +182,31 @@ impl Service {
                 );
             }
         }
+    }
+
+    /// 桥接服务解密事件的非阻塞入队入口。
+    ///
+    /// - 按 `event_id + bot_user_id` 有界去重：同一 bot 重复回调返回
+    ///   [`PushOutcome::Duplicate`]，不同 bot 的同一 `event_id` 互不影响；
+    /// - 仅在入队成功后才写入去重表，队列满返回 [`QueueFull`] 供回调端点返回 503；
+    /// - 不访问网络、不 await，可在回调 handler 中安全调用。
+    pub fn try_push_decrypted(
+        &self,
+        target: TargetedDecryptedEvent,
+    ) -> Result<PushOutcome, QueueFull> {
+        let mut dedup = self
+            .decrypted_dedup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = target.dedup_key();
+        if dedup.contains(&key) {
+            return Ok(PushOutcome::Duplicate);
+        }
+        self.dispatcher_tx
+            .try_send(EventInput::Decrypted(target))
+            .map_err(|_| QueueFull)?;
+        dedup.insert(key);
+        Ok(PushOutcome::Accepted)
     }
 
     /// 断开指定 bot 的全部 WS 连接（删除 bot、轮换密钥、禁用时调用）。
@@ -113,17 +222,17 @@ impl Service {
 
 /// dispatcher 主循环：串行消费 PDU，保证同一 bot 收到事件的相对顺序。
 async fn dispatcher_loop(
-    mut rx: mpsc::Receiver<PduEvent>,
+    mut rx: mpsc::Receiver<EventInput>,
     registry: Arc<ConnectionRegistry>,
     state: Arc<OneBotState>,
 ) {
-    while let Some(pdu) = rx.recv().await {
+    while let Some(input) = rx.recv().await {
         let connected = registry.connected_bots();
         if connected.is_empty() {
             continue;
         }
 
-        let Some(room_id) = pdu.room_id.clone() else {
+        let Some(room_id) = input.room_id().cloned() else {
             continue;
         };
 
@@ -142,12 +251,17 @@ async fn dispatcher_loop(
                 }
             };
 
+            // 解密来源只投递给回调指定的目标 bot；Timeline 来源保持原广播行为。
+            if !should_deliver_to_bot(&input, &bot.user_id) {
+                continue;
+            }
+
             // 只向已加入该房间的 bot 推送事件。
             if !is_joined(&bot.user_id, &room_id).unwrap_or(false) {
                 continue;
             }
 
-            let Some(event) = build_event_for_bot(&pdu, &room_id, &bot).await else {
+            let Some(event) = build_event_for_bot(&input, &room_id, &bot).await else {
                 continue;
             };
 
@@ -168,8 +282,68 @@ async fn dispatcher_loop(
     }
 }
 
-/// 将一条 PDU 转换为指定 bot 的 OneBot V12 事件。
+/// 将一条事件输入转换为指定 bot 的 OneBot V12 事件。
 async fn build_event_for_bot(
+    input: &EventInput,
+    room_id: &RoomId,
+    bot: &BotRecord,
+) -> Option<Value> {
+    match input {
+        EventInput::Timeline(pdu) => build_timeline_event_for_bot(pdu, room_id, bot).await,
+        EventInput::Decrypted(target) => {
+            build_decrypted_event_for_bot(&target.event, room_id, bot).await
+        }
+    }
+}
+
+/// 将桥接解密后的 `m.room.message` 转换为 OneBot 事件（不写 timeline/DB）。
+async fn build_decrypted_event_for_bot(
+    event: &DecryptedEvent,
+    room_id: &RoomId,
+    bot: &BotRecord,
+) -> Option<Value> {
+    // v1 仅允许 m.room.message（包括编辑内容 m.replace）
+    if event.event_type != "m.room.message" {
+        return None;
+    }
+    let event_id = event.event_id.as_str();
+    let sender = event.sender.as_str();
+    let timestamp_ms = event.origin_server_ts;
+    let bot_user_id = bot.user_id.as_str();
+    let content = &event.content;
+    let kind = classify_room(&bot.user_id, room_id).await.ok()?;
+    let reply_sender = resolve_reply_sender(content, room_id);
+
+    let converted = if is_edit_content(content) {
+        convert_edit_event_from_bridge(
+            event_id,
+            room_id.as_str(),
+            sender,
+            timestamp_ms,
+            content,
+            &kind,
+            bot_user_id,
+            reply_sender.as_deref(),
+        )?
+    } else {
+        convert_message_event_from_bridge(
+            event_id,
+            room_id.as_str(),
+            sender,
+            timestamp_ms,
+            content,
+            &kind,
+            bot_user_id,
+            reply_sender.as_deref(),
+        )?
+    };
+
+    record_event_media_access(&bot.app_id, &converted, room_id);
+    Some(converted)
+}
+
+/// 将一条原始 PDU 转换为指定 bot 的 OneBot V12 事件。
+async fn build_timeline_event_for_bot(
     pdu: &PduEvent,
     room_id: &RoomId,
     bot: &BotRecord,
@@ -403,7 +577,10 @@ pub fn collect_file_ids(value: &Value, out: &mut Vec<String>) {
 mod tests {
     use serde_json::json;
 
-    use super::{collect_file_ids, extract_previous_membership, is_edit_content};
+    use super::{
+        connection::ConnectionRegistry, collect_file_ids, extract_previous_membership,
+        is_edit_content, state::OneBotState, *,
+    };
 
     #[test]
     fn collect_file_ids_walks_message_segments_only_once() {
@@ -442,5 +619,119 @@ mod tests {
         assert!(!is_edit_content(&json!({
             "m.relates_to": {"m.in_reply_to": {"event_id": "$x"}}
         })));
+    }
+
+    #[test]
+    fn event_input_exposes_room_id_and_target_bot_for_decrypted_source() {
+        use crate::service::e2ee_bridge::{DecryptedEvent, TargetedDecryptedEvent};
+
+        let bot_a = UserId::parse("@bot_a:example.org").unwrap().to_owned();
+        let bot_b = UserId::parse("@bot_b:example.org").unwrap().to_owned();
+        let decrypted = DecryptedEvent {
+            room_id: RoomId::parse("!room:example.org").unwrap().to_owned(),
+            event_id: EventId::parse("$e:example.org").unwrap().to_owned(),
+            sender: UserId::parse("@a:example.org").unwrap().to_owned(),
+            event_type: "m.room.message".to_owned(),
+            content: json!({"msgtype": "m.text", "body": "hi"}),
+            origin_server_ts: 1,
+            unsigned: json!({}),
+        };
+        let input = EventInput::Decrypted(TargetedDecryptedEvent {
+            bot_user_id: bot_a.clone(),
+            event: decrypted,
+        });
+        assert_eq!(input.room_id().unwrap().as_str(), "!room:example.org");
+        assert_eq!(input.target_bot_user_id(), Some(&bot_a));
+
+        // 多 bot 场景：仅目标 bot 命中投递条件
+        assert!(should_deliver_to_bot(&input, &bot_a));
+        assert!(!should_deliver_to_bot(&input, &bot_b));
+    }
+
+    #[test]
+    fn decrypted_event_debug_redacts_plaintext_content() {
+        let bot = UserId::parse("@bot_a:example.org").unwrap().to_owned();
+        let input = EventInput::Decrypted(TargetedDecryptedEvent {
+            bot_user_id: bot,
+            event: DecryptedEvent {
+                room_id: RoomId::parse("!room:example.org").unwrap().to_owned(),
+                event_id: EventId::parse("$e:example.org").unwrap().to_owned(),
+                sender: UserId::parse("@a:example.org").unwrap().to_owned(),
+                event_type: "m.room.message".to_owned(),
+                content: json!({"msgtype": "m.text", "body": "TOP-SECRET-PLAINTEXT"}),
+                origin_server_ts: 1,
+                unsigned: json!({"x": "UNSIGNED-SECRET"}),
+            },
+        });
+        let debug = format!("{input:?}");
+        assert!(!debug.contains("TOP-SECRET-PLAINTEXT"));
+        assert!(!debug.contains("UNSIGNED-SECRET"));
+        assert!(debug.contains("redacted"));
+    }
+
+    #[tokio::test]
+    async fn try_push_decrypted_dedups_and_reports_queue_full() {
+        use crate::service::e2ee_bridge::{
+            DecryptedEvent, PushOutcome, QueueFull, TargetedDecryptedEvent,
+        };
+
+        let (tx, mut rx) = mpsc::channel(2);
+        let service = Service {
+            registry: Arc::new(ConnectionRegistry::new(1)),
+            state: Arc::new(OneBotState::new()),
+            dispatcher_tx: tx,
+            dropped_events: AtomicU64::new(0),
+            decrypted_dedup: StdMutex::new(BoundedEventDedup::new(
+                DECRYPTED_EVENT_DEDUP_CAPACITY,
+            )),
+        };
+
+        let bot_a = UserId::parse("@bot_a:example.org").unwrap().to_owned();
+        let bot_b = UserId::parse("@bot_b:example.org").unwrap().to_owned();
+        let make_target = |bot: &OwnedUserId, id: &str| TargetedDecryptedEvent {
+            bot_user_id: bot.clone(),
+            event: DecryptedEvent {
+                room_id: RoomId::parse("!room:example.org").unwrap().to_owned(),
+                event_id: EventId::parse(id).unwrap().to_owned(),
+                sender: UserId::parse("@a:example.org").unwrap().to_owned(),
+                event_type: "m.room.message".to_owned(),
+                content: json!({"msgtype": "m.text", "body": "hi"}),
+                origin_server_ts: 1,
+                unsigned: json!({}),
+            },
+        };
+
+        assert_eq!(
+            service.try_push_decrypted(make_target(&bot_a, "$e1:example.org")).unwrap(),
+            PushOutcome::Accepted
+        );
+        // 同一 bot 相同 event_id 重复入队不会占用额外队列槽位
+        assert_eq!(
+            service.try_push_decrypted(make_target(&bot_a, "$e1:example.org")).unwrap(),
+            PushOutcome::Duplicate
+        );
+        // 不同 bot 回传同一 event_id 不应互相吞掉
+        assert_eq!(
+            service.try_push_decrypted(make_target(&bot_b, "$e1:example.org")).unwrap(),
+            PushOutcome::Accepted
+        );
+        // 队列已满
+        assert_eq!(
+            service.try_push_decrypted(make_target(&bot_a, "$e2:example.org")),
+            Err(QueueFull)
+        );
+
+        // 消费一个槽位后，同一 event_id 可重试成功（队列满时未记录去重）
+        assert!(rx.recv().await.is_some());
+        assert_eq!(
+            service.try_push_decrypted(make_target(&bot_a, "$e2:example.org")).unwrap(),
+            PushOutcome::Accepted
+        );
+
+        // 收到的两条不同 bot 事件保留了各自目标 bot
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert_eq!(first.target_bot_user_id(), Some(&bot_b));
+        assert_eq!(second.target_bot_user_id(), Some(&bot_a));
     }
 }

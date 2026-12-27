@@ -21,11 +21,15 @@ use serde::{
 use url::Url;
 
 pub mod ai;
+pub mod e2ee_bridge;
 pub mod error;
 mod proxy;
 pub mod rate_limiting;
+pub mod todo;
 
 pub use self::ai::*;
+pub use self::e2ee_bridge::*;
+pub use self::todo::*;
 use self::{proxy::ProxyConfig, rate_limiting::Config as RateLimitingConfig};
 
 const SHA256_HEX_LENGTH: u8 = 64;
@@ -114,6 +118,12 @@ pub struct IncompleteConfig {
     pub media: IncompleteMediaConfig,
 
     #[serde(default)]
+    pub todo: IncompleteTodoConfig,
+
+    #[serde(default)]
+    pub e2ee_bridge: IncompleteE2eeBridgeConfig,
+
+    #[serde(default)]
     pub rate_limiting: RateLimitingConfig,
 
     pub emergency_password: Option<String>,
@@ -169,6 +179,10 @@ pub struct Config {
 
     pub media: MediaConfig,
 
+    pub todo: TodoConfig,
+
+    pub e2ee_bridge: E2eeBridgeConfig,
+
     pub rate_limiting: RateLimitingConfig,
 
     pub emergency_password: Option<String>,
@@ -221,6 +235,8 @@ impl TryFrom<IncompleteConfig> for Config {
             turn,
             ai,
             media,
+            todo,
+            e2ee_bridge,
             rate_limiting,
             emergency_password,
             catchall,
@@ -267,6 +283,10 @@ impl TryFrom<IncompleteConfig> for Config {
         };
 
         let ai = AiConfig::from(ai);
+
+        let todo = TodoConfig::from(todo);
+
+        let e2ee_bridge = E2eeBridgeConfig::from(e2ee_bridge);
 
         let media = MediaConfig {
             backend: match media.backend {
@@ -332,6 +352,8 @@ impl TryFrom<IncompleteConfig> for Config {
             turn,
             ai,
             media,
+            todo,
+            e2ee_bridge,
             rate_limiting,
             emergency_password,
             catchall,
@@ -859,6 +881,8 @@ impl std::fmt::Display for Config {
             ("Well-known server name", self.well_known.server.as_str()),
             ("Well-known client URL", &self.well_known.client),
             ("AI", &self.ai.to_string()),
+            ("Todo", &self.todo.to_string()),
+            ("E2EE bridge", &self.e2ee_bridge.to_string()),
         ];
 
         let mut msg: String = "Active config values:\n\n".to_owned();

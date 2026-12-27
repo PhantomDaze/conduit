@@ -9,7 +9,7 @@ pub use data::Data;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand::{Rng, RngCore};
 use ruma::{
-    OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
+    DeviceId, OwnedDeviceId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, ServerName, UserId,
     api::error::ErrorKind,
     events::{
         GlobalAccountDataEventType,
@@ -24,7 +24,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use subtle::ConstantTimeEq;
 use tracing::{info, warn};
 
-use crate::{Error, Result, services, utils};
+use crate::{
+    Error, Result,
+    api::client_server::{DEVICE_ID_LENGTH, TOKEN_LENGTH},
+    services, utils,
+};
 
 /// API 密钥的随机字节数（base64url 无填充后为 43 个字符）。
 const API_KEY_BYTES: usize = 32;
@@ -34,6 +38,8 @@ const API_KEY_PREFIX_LEN: usize = 6;
 const MAX_APP_ID_ATTEMPTS: usize = 256;
 /// Bot 名称最大字符数。
 const MAX_BOT_NAME_CHARS: usize = 64;
+/// Bot 设备显示名称最大字符数。
+const MAX_DEVICE_DISPLAY_NAME_CHARS: usize = 64;
 
 /// 持久化的 bot 记录。不包含 API 密钥明文，只保存哈希与前缀。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -65,6 +71,35 @@ pub struct CreatedBot {
     pub bot: BotRecord,
     /// 新生成的 API 密钥明文。
     pub api_key: String,
+}
+
+/// 创建或轮换 device 后返回的凭据；`access_token` 只在此时明文返回一次。
+#[derive(Clone)]
+pub struct BotDeviceCredentials {
+    /// 对应的 bot 虚拟用户 ID。
+    pub user_id: OwnedUserId,
+    /// 新创建/轮换的 Matrix device ID。
+    pub device_id: OwnedDeviceId,
+    /// 新签发的 Matrix access token。
+    pub access_token: String,
+}
+
+impl std::fmt::Debug for BotDeviceCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // access_token 绝不通过 Debug 输出
+        f.debug_struct("BotDeviceCredentials")
+            .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
+            .field(
+                "access_token",
+                &if self.access_token.is_empty() {
+                    "not set"
+                } else {
+                    "set (redacted)"
+                },
+            )
+            .finish()
+    }
 }
 
 /// bot 被删除、轮换密钥或禁用时的同步回调（由 OneBot 网关注册，用于断开现有 WS 连接）。
@@ -292,9 +327,24 @@ impl Service {
     }
 
     /// 仅删除 bot 记录，虚拟用户保留。
+    ///
+    /// 删除记录前会先撤销该 bot 用户的所有 Matrix device（含 access token）；
+    /// 撤销失败时保留 bot 记录并返回错误，避免留下仍可使用但不受管理的令牌。
     pub fn delete_bot(&self, app_id: &str) -> Result<()> {
+        self.delete_bot_with(app_id, revoke_all_bot_devices)
+    }
+
+    /// 删除 bot 记录的通用实现；`revoke_devices` 在删除记录前执行，便于测试注入。
+    fn delete_bot_with(
+        &self,
+        app_id: &str,
+        revoke_devices: impl FnOnce(&UserId) -> Result<()>,
+    ) -> Result<()> {
         {
             let _guard = self.lock_mutations();
+            let bot = self.require_bot(app_id)?;
+            // 先撤销全部 device/token，失败则中止删除并保留记录
+            revoke_devices(&bot.user_id)?;
             if !self.db.delete_bot(app_id)? {
                 return Err(Error::BadRequest(ErrorKind::NotFound, "Bot not found"));
             }
@@ -304,6 +354,183 @@ impl Service {
         self.notify_disconnect(app_id);
 
         info!("Deleted bot {app_id}");
+
+        Ok(())
+    }
+
+    /// 为 bot 创建一个新的 Matrix device 与 access token。
+    pub fn create_bot_device(
+        &self,
+        app_id: &str,
+        display_name: Option<String>,
+    ) -> Result<BotDeviceCredentials> {
+        self.create_bot_device_with(
+            app_id,
+            display_name,
+            |user_id| services().users.exists(user_id),
+            |user_id, device_id, token, display_name| {
+                services()
+                    .users
+                    .create_device(user_id, device_id, token, display_name)
+            },
+        )
+    }
+
+    /// 创建 device 的通用实现（随机生成 device_id/token，测试可注入用户存在检查与创建）。
+    fn create_bot_device_with(
+        &self,
+        app_id: &str,
+        display_name: Option<String>,
+        user_exists: impl FnOnce(&UserId) -> Result<bool>,
+        create_device: impl FnOnce(&UserId, &DeviceId, &str, Option<String>) -> Result<()>,
+    ) -> Result<BotDeviceCredentials> {
+        let device_id: OwnedDeviceId = utils::random_string(DEVICE_ID_LENGTH).into();
+        let access_token = utils::random_string(TOKEN_LENGTH);
+        self.create_bot_device_inner(
+            app_id,
+            display_name,
+            device_id,
+            access_token,
+            user_exists,
+            create_device,
+        )
+    }
+
+    fn create_bot_device_inner(
+        &self,
+        app_id: &str,
+        display_name: Option<String>,
+        device_id: OwnedDeviceId,
+        access_token: String,
+        user_exists: impl FnOnce(&UserId) -> Result<bool>,
+        create_device: impl FnOnce(&UserId, &DeviceId, &str, Option<String>) -> Result<()>,
+    ) -> Result<BotDeviceCredentials> {
+        let _guard = self.lock_mutations();
+        let bot = self.require_bot(app_id)?;
+        let display_name = match display_name {
+            Some(name) => validate_device_display_name(&name)?,
+            None => bot.name.clone(),
+        };
+
+        // users.create_device 对不存在用户会 panic，必须先确认虚拟用户存在
+        if !user_exists(&bot.user_id)? {
+            return Err(Error::BadRequest(ErrorKind::NotFound, "Bot user not found"));
+        }
+
+        create_device(&bot.user_id, &device_id, &access_token, Some(display_name))?;
+
+        info!(
+            app_id = %bot.app_id,
+            user_id = %bot.user_id,
+            device_id = %device_id,
+            "Created Matrix device for bot"
+        );
+
+        Ok(BotDeviceCredentials {
+            user_id: bot.user_id,
+            device_id,
+            access_token,
+        })
+    }
+
+    /// 轮换 bot 某个 device 的 access token，保留该 device 的密钥与元数据。
+    pub fn rotate_bot_device_token(
+        &self,
+        app_id: &str,
+        device_id: &DeviceId,
+    ) -> Result<BotDeviceCredentials> {
+        self.rotate_bot_device_token_with(
+            app_id,
+            device_id,
+            |user_id| {
+                services()
+                    .users
+                    .all_device_ids(user_id)
+                    .collect::<Result<Vec<_>>>()
+            },
+            |user_id, device_id, token| services().users.set_token(user_id, device_id, token),
+        )
+    }
+
+    fn rotate_bot_device_token_with(
+        &self,
+        app_id: &str,
+        device_id: &DeviceId,
+        list_devices: impl FnOnce(&UserId) -> Result<Vec<OwnedDeviceId>>,
+        set_token: impl FnOnce(&UserId, &DeviceId, &str) -> Result<()>,
+    ) -> Result<BotDeviceCredentials> {
+        let access_token = utils::random_string(TOKEN_LENGTH);
+        self.rotate_bot_device_token_inner(
+            app_id,
+            device_id,
+            access_token,
+            list_devices,
+            set_token,
+        )
+    }
+
+    fn rotate_bot_device_token_inner(
+        &self,
+        app_id: &str,
+        device_id: &DeviceId,
+        access_token: String,
+        list_devices: impl FnOnce(&UserId) -> Result<Vec<OwnedDeviceId>>,
+        set_token: impl FnOnce(&UserId, &DeviceId, &str) -> Result<()>,
+    ) -> Result<BotDeviceCredentials> {
+        let _guard = self.lock_mutations();
+        let bot = self.require_bot(app_id)?;
+        ensure_bot_device(&bot.user_id, device_id, list_devices)?;
+
+        set_token(&bot.user_id, device_id, &access_token)?;
+
+        info!(
+            app_id = %bot.app_id,
+            user_id = %bot.user_id,
+            device_id = %device_id,
+            "Rotated Matrix device token for bot"
+        );
+
+        Ok(BotDeviceCredentials {
+            user_id: bot.user_id,
+            device_id: device_id.to_owned(),
+            access_token,
+        })
+    }
+
+    /// 删除 bot 的某个 Matrix device（同时使其 access token 失效）。
+    pub fn delete_bot_device(&self, app_id: &str, device_id: &DeviceId) -> Result<()> {
+        self.delete_bot_device_with(
+            app_id,
+            device_id,
+            |user_id| {
+                services()
+                    .users
+                    .all_device_ids(user_id)
+                    .collect::<Result<Vec<_>>>()
+            },
+            |user_id, device_id| services().users.remove_device(user_id, device_id),
+        )
+    }
+
+    fn delete_bot_device_with(
+        &self,
+        app_id: &str,
+        device_id: &DeviceId,
+        list_devices: impl FnOnce(&UserId) -> Result<Vec<OwnedDeviceId>>,
+        remove_device: impl FnOnce(&UserId, &DeviceId) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self.lock_mutations();
+        let bot = self.require_bot(app_id)?;
+        ensure_bot_device(&bot.user_id, device_id, list_devices)?;
+
+        remove_device(&bot.user_id, device_id)?;
+
+        info!(
+            app_id = %bot.app_id,
+            user_id = %bot.user_id,
+            device_id = %device_id,
+            "Deleted Matrix device for bot"
+        );
 
         Ok(())
     }
@@ -500,6 +727,57 @@ pub fn validate_bot_name(name: &str) -> Result<String> {
     }
 
     Ok(trimmed.to_owned())
+}
+
+/// 校验并规范化 bot device 显示名称（去除首尾空白）。
+pub fn validate_device_display_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+
+    if trimmed.is_empty() {
+        return Err(Error::BadRequest(
+            ErrorKind::InvalidParam,
+            "Device display name must not be empty",
+        ));
+    }
+
+    if trimmed.chars().count() > MAX_DEVICE_DISPLAY_NAME_CHARS {
+        return Err(Error::BadRequest(
+            ErrorKind::InvalidParam,
+            "Device display name must be at most 64 characters",
+        ));
+    }
+
+    if trimmed.chars().any(char::is_control) {
+        return Err(Error::BadRequest(
+            ErrorKind::InvalidParam,
+            "Device display name contains invalid characters",
+        ));
+    }
+
+    Ok(trimmed.to_owned())
+}
+
+/// 确认 device 属于该 bot 用户；不属于时返回 NotFound。
+fn ensure_bot_device(
+    user_id: &UserId,
+    device_id: &DeviceId,
+    list_devices: impl FnOnce(&UserId) -> Result<Vec<OwnedDeviceId>>,
+) -> Result<()> {
+    let devices = list_devices(user_id)?;
+    if devices.iter().any(|existing| existing.as_str() == device_id.as_str()) {
+        Ok(())
+    } else {
+        Err(Error::BadRequest(ErrorKind::NotFound, "Bot device not found"))
+    }
+}
+
+/// 撤销 bot 用户的全部 Matrix device（删除 bot 前调用）。
+fn revoke_all_bot_devices(user_id: &UserId) -> Result<()> {
+    for device_id in services().users.all_device_ids(user_id) {
+        let device_id = device_id?;
+        services().users.remove_device(user_id, &device_id)?;
+    }
+    Ok(())
 }
 
 /// 生成 12 位数字的 app_id，首位不为 0。
@@ -1054,17 +1332,17 @@ mod tests {
         let app_id = created.bot.app_id;
 
         assert_bad_request(
-            service.delete_bot("000000000000"),
+            service.delete_bot_with("000000000000", |_| Ok(())),
             ErrorKind::NotFound,
             "Bot not found",
         );
 
-        service.delete_bot(&app_id).unwrap();
+        service.delete_bot_with(&app_id, |_| Ok(())).unwrap();
         assert_eq!(service.get_bot(&app_id).unwrap(), None);
         assert!(service.list_bots().unwrap().is_empty());
 
         assert_bad_request(
-            service.delete_bot(&app_id),
+            service.delete_bot_with(&app_id, |_| Ok(())),
             ErrorKind::NotFound,
             "Bot not found",
         );
@@ -1150,7 +1428,7 @@ mod tests {
 
         // 轮换密钥与删除各自触发一次
         service.rotate_api_key(&app_id).unwrap();
-        service.delete_bot(&app_id).unwrap();
+        service.delete_bot_with(&app_id, |_| Ok(())).unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
             vec![app_id.clone(), app_id.clone(), app_id]
@@ -1220,5 +1498,271 @@ mod tests {
             .verify_credentials(&created.bot.app_id, "not-the-key")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn delete_bot_revokes_devices_before_deleting_record() {
+        let (service, data) = mock_service();
+        let created = create_test_bot(&service, "Device Owner", false);
+        let app_id = created.bot.app_id.clone();
+        let expected_user = created.bot.user_id.clone();
+        let revocations = Mutex::new(Vec::new());
+
+        service
+            .delete_bot_with(&app_id, |user_id| {
+                // 回调执行时记录仍存在，证明撤销发生在删除记录之前
+                assert!(data.get_bot(&app_id)?.is_some());
+                revocations.lock().unwrap().push(user_id.to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            revocations.into_inner().unwrap(),
+            vec![expected_user]
+        );
+        assert_eq!(service.get_bot(&app_id).unwrap(), None);
+    }
+
+    #[test]
+    fn delete_bot_keeps_record_when_device_revocation_fails() {
+        let (service, _data) = mock_service();
+        let created = create_test_bot(&service, "Keep On Failure", false);
+        let app_id = created.bot.app_id.clone();
+
+        let result = service.delete_bot_with(&app_id, |_| {
+            Err(Error::BadRequest(ErrorKind::Unknown, "revoke failed"))
+        });
+        assert_bad_request(result, ErrorKind::Unknown, "revoke failed");
+        // 记录仍保留，以便修复后重试
+        assert_eq!(service.get_bot(&app_id).unwrap(), Some(created.bot));
+    }
+
+    #[test]
+    fn create_bot_device_generates_credentials_and_default_name() {
+        let (service, _data) = mock_service();
+        let created = create_test_bot(&service, "Device Bot", false);
+        let app_id = created.bot.app_id.clone();
+        let captured = Mutex::new(Vec::<(OwnedUserId, String, String, Option<String>)>::new());
+
+        let credentials = service
+            .create_bot_device_with(
+                &app_id,
+                None,
+                |user_id| {
+                    assert_eq!(user_id, &created.bot.user_id);
+                    Ok(true)
+                },
+                |user_id, device_id, token, display_name| {
+                    captured.lock().unwrap().push((
+                        user_id.to_owned(),
+                        device_id.to_string(),
+                        token.to_owned(),
+                        display_name,
+                    ));
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(credentials.user_id, created.bot.user_id);
+        assert_eq!(credentials.device_id.as_str().len(), 10);
+        assert!(credentials
+            .device_id
+            .as_str()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(credentials.access_token.len(), 32);
+        assert!(credentials.access_token.chars().all(|c| c.is_ascii_alphanumeric()));
+
+        let captured = captured.into_inner().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0, created.bot.user_id);
+        assert_eq!(captured[0].1, credentials.device_id.to_string());
+        assert_eq!(captured[0].2, credentials.access_token);
+        assert_eq!(captured[0].3.as_deref(), Some("Device Bot"));
+
+        // Debug 输出不得包含 access_token
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains(&credentials.access_token));
+        assert!(debug.contains("redacted"));
+    }
+
+    #[test]
+    fn create_bot_device_validates_name_and_user_existence() {
+        let (service, _data) = mock_service();
+        let created = create_test_bot(&service, "Device Bot", false);
+        let app_id = created.bot.app_id.clone();
+
+        // 用户不存在：返回 NotFound 且不调用 create_device
+        let called = Mutex::new(false);
+        assert_bad_request(
+            service.create_bot_device_with(
+                &app_id,
+                None,
+                |_| Ok(false),
+                |_, _, _, _| {
+                    *called.lock().unwrap() = true;
+                    Ok(())
+                },
+            ),
+            ErrorKind::NotFound,
+            "Bot user not found",
+        );
+        assert!(!*called.lock().unwrap());
+
+        // 自定义显示名：trim 后传入
+        let saved_name = Mutex::new(None);
+        service
+            .create_bot_device_with(
+                &app_id,
+                Some("  My Device  ".to_owned()),
+                |_| Ok(true),
+                |_, _, _, display_name| {
+                    *saved_name.lock().unwrap() = display_name;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(saved_name.into_inner().unwrap().as_deref(), Some("My Device"));
+
+        // 空显示名 / 过长 / 控制字符
+        for (bad, expected) in [
+            (String::new(), "Device display name must not be empty"),
+            ("   ".to_owned(), "Device display name must not be empty"),
+            (
+                "a".repeat(65),
+                "Device display name must be at most 64 characters",
+            ),
+            (
+                "bad\nname".to_owned(),
+                "Device display name contains invalid characters",
+            ),
+        ] {
+            let result = service.create_bot_device_with(
+                &app_id,
+                Some(bad),
+                |_| Ok(true),
+                |_, _, _, _| Ok(()),
+            );
+            assert_bad_request(result, ErrorKind::InvalidParam, expected);
+        }
+
+        // 不存在的 bot
+        assert_bad_request(
+            service.create_bot_device_with(
+                "000000000000",
+                None,
+                |_| Ok(true),
+                |_, _, _, _| Ok(()),
+            ),
+            ErrorKind::NotFound,
+            "Bot not found",
+        );
+    }
+
+    #[test]
+    fn rotate_bot_device_token_checks_ownership_and_updates_token() {
+        let (service, _data) = mock_service();
+        let created = create_test_bot(&service, "Rotate Bot", false);
+        let app_id = created.bot.app_id.clone();
+        let device = OwnedDeviceId::from("DEVICE1234");
+        let other_device = OwnedDeviceId::from("OTHER56789");
+
+        let captured_token = Mutex::new(None);
+        let captured_device = Mutex::new(None);
+        let credentials = service
+            .rotate_bot_device_token_with(
+                &app_id,
+                &device,
+                |user_id| {
+                    assert_eq!(user_id, &created.bot.user_id);
+                    Ok(vec![other_device.clone(), device.clone()])
+                },
+                |user_id, device_id, token| {
+                    assert_eq!(user_id, &created.bot.user_id);
+                    *captured_device.lock().unwrap() = Some(device_id.to_owned());
+                    *captured_token.lock().unwrap() = Some(token.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(credentials.user_id, created.bot.user_id);
+        assert_eq!(credentials.device_id, device);
+        assert_eq!(credentials.access_token.len(), 32);
+        assert_eq!(captured_device.into_inner().unwrap(), Some(device.clone()));
+        assert_eq!(
+            captured_token.into_inner().unwrap(),
+            Some(credentials.access_token)
+        );
+
+        // device 不属于该 bot：不调用 set_token
+        let called = Mutex::new(false);
+        assert_bad_request(
+            service.rotate_bot_device_token_with(
+                &app_id,
+                &device,
+                |_| Ok(vec![other_device]),
+                |_, _, _| {
+                    *called.lock().unwrap() = true;
+                    Ok(())
+                },
+            ),
+            ErrorKind::NotFound,
+            "Bot device not found",
+        );
+        assert!(!*called.lock().unwrap());
+    }
+
+    #[test]
+    fn delete_bot_device_checks_ownership_and_removes() {
+        let (service, _data) = mock_service();
+        let created = create_test_bot(&service, "Delete Device Bot", false);
+        let app_id = created.bot.app_id.clone();
+        let device = OwnedDeviceId::from("DEVICE1234");
+
+        let removed = Mutex::new(None);
+        service
+            .delete_bot_device_with(
+                &app_id,
+                &device,
+                |_| Ok(vec![device.clone()]),
+                |user_id, device_id| {
+                    assert_eq!(user_id, &created.bot.user_id);
+                    *removed.lock().unwrap() = Some(device_id.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(removed.into_inner().unwrap(), Some(device.clone()));
+
+        let called = Mutex::new(false);
+        assert_bad_request(
+            service.delete_bot_device_with(
+                &app_id,
+                &device,
+                |_| Ok(Vec::new()),
+                |_, _| {
+                    *called.lock().unwrap() = true;
+                    Ok(())
+                },
+            ),
+            ErrorKind::NotFound,
+            "Bot device not found",
+        );
+        assert!(!*called.lock().unwrap());
+    }
+
+    #[test]
+    fn validate_device_display_name_boundaries() {
+        assert_eq!(validate_device_display_name("  Phone  ").unwrap(), "Phone");
+        assert_eq!(
+            validate_device_display_name(&"a".repeat(64)).unwrap(),
+            "a".repeat(64)
+        );
+        assert!(validate_device_display_name(&"a".repeat(65)).is_err());
+        assert!(validate_device_display_name("").is_err());
+        assert!(validate_device_display_name("bad\u{0000}name").is_err());
     }
 }

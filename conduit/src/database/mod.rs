@@ -204,6 +204,10 @@ pub struct KeyValueDatabase {
     /// Bot 记录：app_id -> BotRecord JSON
     pub(super) id_bots: Arc<dyn KvTree>,
 
+    //todo: Todo 集成
+    /// Todo 集成持久化状态：key `state` -> TodoState JSON
+    pub(super) id_todo_integration: Arc<dyn KvTree>,
+
     //pub pusher: pusher::PushData,
     pub(super) senderkey_pusher: Arc<dyn KvTree>,
 
@@ -402,6 +406,7 @@ impl KeyValueDatabase {
             servercurrentevent_data: builder.open_tree("servercurrentevent_data")?,
             id_appserviceregistrations: builder.open_tree("id_appserviceregistrations")?,
             id_bots: builder.open_tree("id_bots")?,
+            id_todo_integration: builder.open_tree("id_todo_integration")?,
             senderkey_pusher: builder.open_tree("senderkey_pusher")?,
             global: builder.open_tree("global")?,
             server_signingkeys: builder.open_tree("server_signingkeys")?,

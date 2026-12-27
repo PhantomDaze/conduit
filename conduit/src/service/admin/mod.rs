@@ -429,6 +429,25 @@ enum AdminCommand {
         /// 要拒绝的房间 ID，例如 !room:example.com
         room_id: OwnedRoomId,
     },
+
+    /// 将 Matrix 用户绑定到 todo 账号
+    ///
+    /// 绑定后该 Matrix 用户可使用 `!todo` 房间命令与 Todo 集成 API 操作自己的任务。
+    LinkTodo {
+        /// 要绑定的 Matrix 用户 ID，例如 @alice:example.com
+        matrix_user_id: OwnedUserId,
+        /// todo 系统中对应的用户名
+        todo_username: String,
+    },
+
+    /// 解除 Matrix 用户与 todo 账号的绑定
+    UnlinkTodo {
+        /// 要解绑的 Matrix 用户 ID，例如 @alice:example.com
+        matrix_user_id: OwnedUserId,
+    },
+
+    /// 列出所有 Matrix 用户与 todo 账号的绑定
+    ListTodoLinks,
 }
 
 #[derive(Args, Debug)]
@@ -1841,6 +1860,82 @@ impl Service {
                 }
                 .into()
             }
+            AdminCommand::LinkTodo {
+                matrix_user_id,
+                todo_username,
+            } => {
+                let todo_username = todo_username.trim();
+                let reply = if todo_username.is_empty() {
+                    "绑定失败：todo 用户名不能为空。".to_owned()
+                } else {
+                    match services().todo.client() {
+                        Ok(client) => match client
+                            .put_link(
+                                matrix_user_id.as_str(),
+                                todo_username,
+                                Some(sender.as_str()),
+                            )
+                            .await
+                        {
+                            Ok(link) => format!(
+                                "已绑定 Matrix 用户 {} 到 Todo 用户 {}（user_id: {}）。",
+                                link.matrix_user_id, link.username, link.user_id
+                            ),
+                            Err(e) => format!("绑定失败：{}", e.user_message()),
+                        },
+                        Err(e) => format!("绑定失败：{}", e.user_message()),
+                    }
+                };
+                RoomMessageEventContent::text_plain(reply).into()
+            }
+            AdminCommand::UnlinkTodo { matrix_user_id } => {
+                let reply = match services().todo.client() {
+                    Ok(client) => match client.delete_link(matrix_user_id.as_str()).await {
+                        Ok(response) => match response.deleted.as_bool() {
+                            Some(true) => {
+                                format!("已解除 Matrix 用户 {matrix_user_id} 的 Todo 绑定。")
+                            }
+                            Some(false) => {
+                                format!("Matrix 用户 {matrix_user_id} 当前没有 Todo 绑定。")
+                            }
+                            None => format!(
+                                "已请求解除 Matrix 用户 {matrix_user_id} 的 Todo 绑定（服务端返回：{}）。",
+                                response.deleted
+                            ),
+                        },
+                        Err(e) => format!("解绑失败：{}", e.user_message()),
+                    },
+                    Err(e) => format!("解绑失败：{}", e.user_message()),
+                };
+                RoomMessageEventContent::text_plain(reply).into()
+            }
+            AdminCommand::ListTodoLinks => {
+                let reply = match services().todo.client() {
+                    Ok(client) => match client.links().await {
+                        Ok(links) => {
+                            if links.is_empty() {
+                                "当前没有 Todo 绑定。".to_owned()
+                            } else {
+                                let mut output = format!("Todo 绑定（{}）：\n", links.len());
+                                for link in links {
+                                    output.push_str(&format!(
+                                        "- {} -> {}（user_id: {}，created_at: {}，created_by: {}）\n",
+                                        link.matrix_user_id,
+                                        link.username,
+                                        link.user_id,
+                                        link.created_at.as_deref().unwrap_or("-"),
+                                        link.created_by.as_deref().unwrap_or("-"),
+                                    ));
+                                }
+                                output
+                            }
+                        }
+                        Err(e) => format!("获取 Todo 绑定列表失败：{}", e.user_message()),
+                    },
+                    Err(e) => format!("获取 Todo 绑定列表失败：{}", e.user_message()),
+                };
+                RoomMessageEventContent::text_plain(reply).into()
+            }
         };
 
         Ok(reply_message_content)
@@ -2684,5 +2779,85 @@ mod test {
             parse_command("@conduit:server.name: reject-bot-invite 123456789012 not-a-room")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn help_lists_todo_link_commands() {
+        let error = AdminCommand::try_parse_from(["argv[0] doesn't matter", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("link-todo"));
+        assert!(error.contains("unlink-todo"));
+        assert!(error.contains("list-todo-links"));
+        assert!(error.contains("将 Matrix 用户绑定到 todo 账号"));
+    }
+
+    #[test]
+    fn parse_todo_link_commands() {
+        match parse_command("@conduit:server.name: link-todo @alice:example.com alice").unwrap() {
+            AdminCommand::LinkTodo {
+                matrix_user_id,
+                todo_username,
+            } => {
+                assert_eq!(matrix_user_id.as_str(), "@alice:example.com");
+                assert_eq!(todo_username, "alice");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // 下划线命令名兼容
+        match parse_command("@conduit:server.name: link_todo @bob:example.org bob").unwrap() {
+            AdminCommand::LinkTodo {
+                matrix_user_id,
+                todo_username,
+            } => {
+                assert_eq!(matrix_user_id.as_str(), "@bob:example.org");
+                assert_eq!(todo_username, "bob");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // 带引号的合法用户名（todo 用户名不允许空格，下划线为合法字符；此处验证引号解析）
+        match parse_command("@conduit:server.name: link-todo @alice:example.com \"alice_smith\"")
+            .unwrap()
+        {
+            AdminCommand::LinkTodo { todo_username, .. } => {
+                assert_eq!(todo_username, "alice_smith");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        // 非法 Matrix 用户 ID / 缺少参数
+        assert!(parse_command("@conduit:server.name: link-todo not-a-user alice").is_err());
+        assert!(parse_command("@conduit:server.name: link-todo @alice:example.com").is_err());
+        assert!(parse_command("@conduit:server.name: link-todo").is_err());
+        assert!(
+            parse_command("@conduit:server.name: link-todo @alice:example.com alice extra")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_unlink_todo_and_list_todo_links() {
+        match parse_command("@conduit:server.name: unlink-todo @alice:example.com").unwrap() {
+            AdminCommand::UnlinkTodo { matrix_user_id } => {
+                assert_eq!(matrix_user_id.as_str(), "@alice:example.com");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        match parse_command("@conduit:server.name: unlink_todo @bob:example.org").unwrap() {
+            AdminCommand::UnlinkTodo { matrix_user_id } => {
+                assert_eq!(matrix_user_id.as_str(), "@bob:example.org");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(parse_command("@conduit:server.name: unlink-todo not-a-user").is_err());
+        assert!(parse_command("@conduit:server.name: unlink-todo").is_err());
+
+        assert!(matches!(
+            parse_command("@conduit:server.name: list-todo-links").unwrap(),
+            AdminCommand::ListTodoLinks
+        ));
+        assert!(matches!(
+            parse_command("@conduit:server.name: list_todo_links").unwrap(),
+            AdminCommand::ListTodoLinks
+        ));
     }
 }

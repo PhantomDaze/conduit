@@ -14,6 +14,7 @@ pub mod admin;
 pub mod ai;
 pub mod appservice;
 pub mod bots;
+pub mod e2ee_bridge;
 pub mod globals;
 pub mod key_backups;
 pub mod media;
@@ -23,6 +24,7 @@ pub mod pusher;
 pub mod rate_limiting;
 pub mod rooms;
 pub mod sending;
+pub mod todo;
 pub mod transaction_ids;
 pub mod uiaa;
 pub mod users;
@@ -43,6 +45,7 @@ pub struct Services {
     pub media: Arc<media::Service>,
     pub sending: Arc<sending::Service>,
     pub rate_limiting: Arc<rate_limiting::Service>,
+    pub todo: todo::Service,
 }
 
 impl Services {
@@ -59,6 +62,7 @@ impl Services {
             + key_backups::Data
             + media::Data
             + sending::Data
+            + todo::Data
             + 'static,
     >(
         db: &'static D,
@@ -73,6 +77,23 @@ impl Services {
             bots.set_disconnect_hook(Arc::new(move |app_id: &str| {
                 registry.disconnect_bot(app_id);
             }));
+        }
+
+        // Todo 集成服务需在 config 被 globals 消耗前构建
+        let todo = todo::Service::build(db, config.todo.clone(), &config.server_name);
+
+        // E2EE 桥接配置校验：启用但无效时在启动阶段明确记录错误（不含密钥），不阻止启动
+        if config.e2ee_bridge.enabled {
+            if let Some(message) = config.e2ee_bridge.config_error() {
+                tracing::error!(
+                    error = %message,
+                    "E2EE 桥接配置无效，加密房间桥接功能不可用"
+                );
+            } else {
+                tracing::info!("E2EE 桥接已启用");
+            }
+        } else {
+            tracing::info!("E2EE 桥接未启用");
         }
 
         Ok(Self {
@@ -145,6 +166,8 @@ impl Services {
             sending: sending::Service::build(db, &config),
 
             rate_limiting: rate_limiting::Service::build(&config),
+
+            todo,
 
             globals: globals::Service::load(db, config)?,
         })

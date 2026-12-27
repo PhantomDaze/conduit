@@ -6,7 +6,9 @@
 //! - 所有 RoomId / UserId / EventId 均使用 ruma 解析，解析失败返回 10003；
 //! - 写 PDU 前先获取房间 state 锁，且不在 std 锁内 await；
 //! - 内部 `crate::Error` 只按 discriminant 记录日志，响应中不泄露内部错误细节；
-//! - E2EE：不向加密房间发送消息或修改房间名称（返回 34001）。撤回（redaction）与
+//! - E2EE：配置 `[global.e2ee_bridge]` 后，加密房间的文本类消息经桥接服务加密发送
+//!   （返回真实 event_id/time）；加密媒体发送返回 34001；未配置桥时加密房间发送仍
+//!   返回 34001。房间改名等状态事件不加密，允许在加密房间执行；撤回（redaction）与
 //!   离开房间（membership）不携带加密消息内容，允许在加密房间执行；
 //! - 私聊只复用已存在的 DM 房间，不自动创建；找不到返回 35001；
 //! - 一条消息最多包含一个媒体/位置段（Matrix 单个 `m.room.message` 无法表达多附件），
@@ -41,6 +43,7 @@ use crate::{
     Error,
     service::{
         bots::BotRecord,
+        e2ee_bridge::{self, BridgeError, BridgeSendResponse},
         onebot::{
             classify,
             convert::RoomKind,
@@ -52,14 +55,38 @@ use crate::{
     services,
 };
 
-/// 加密房间错误提示（发送消息）。
+/// 加密房间错误提示（未配置桥或桥不可用时保留原错误；也用于 append_message_pdu 防线）。
 fn encrypted_message_error() -> OneBotError {
     OneBotError::platform("加密房间不支持发送消息（encrypted rooms are not supported）")
 }
 
-/// 加密房间错误提示（写状态事件）。
-fn encrypted_state_error() -> OneBotError {
-    OneBotError::platform("加密房间不支持此操作（encrypted rooms are not supported）")
+/// 加密房间媒体发送错误提示（v1 不支持加密媒体）。
+fn encrypted_media_error() -> OneBotError {
+    OneBotError::platform(
+        "加密房间不支持发送媒体消息（encrypted media is not supported in encrypted rooms）",
+    )
+}
+
+/// 将桥接服务错误映射为 OneBot 错误（不包含正文或令牌；未配置/不可用返回 34001）。
+///
+/// 未启用返回旧 `34001` 文案；已启用但配置无效返回带原因（不含密钥）的 `34001`；
+/// 桥接网络不可达/超时返回 `33001`。
+fn map_bridge_error(error: &BridgeError) -> OneBotError {
+    match error {
+        BridgeError::Disabled => encrypted_message_error(),
+        BridgeError::Misconfigured(message) => {
+            OneBotError::platform(format!("E2EE 桥接配置无效：{message}"))
+        }
+        BridgeError::Network(_) => OneBotError::network("E2EE 桥接服务不可达"),
+        BridgeError::Upstream { status, .. } => {
+            warn!(status, "OneBot encrypted send failed via E2EE bridge");
+            OneBotError::platform(format!("E2EE 桥接服务发送失败（HTTP {status}）"))
+        }
+        BridgeError::InvalidResponse(_) => {
+            warn!("OneBot encrypted send got invalid E2EE bridge response");
+            OneBotError::platform("E2EE 桥接服务响应异常")
+        }
+    }
 }
 
 /// 动作执行上下文：由 WebSocket / HTTP 接入层提供。
@@ -788,27 +815,36 @@ async fn leave_channel(
     Ok(Value::Null)
 }
 
+/// 校验房间改名权限（不检查房间是否加密：状态事件不加密，加密房间允许改名）。
+fn check_room_name_preconditions(joined: bool, can_send_state: bool) -> Result<(), OneBotError> {
+    if !joined {
+        return Err(OneBotError::logic("Bot 未加入目标房间"));
+    }
+    if !can_send_state {
+        return Err(OneBotError::forbidden("Bot 没有修改房间名称的权限"));
+    }
+    Ok(())
+}
+
 /// 发送 `m.room.name` 状态事件（调用方负责校验房间分类与成员关系）。
 async fn set_room_name_pdu(
     ctx: &ActionContext,
     room_id: &RoomId,
     room_name: &str,
 ) -> Result<(), OneBotError> {
-    if !user_is_joined(&ctx.bot.user_id, room_id)? {
-        return Err(OneBotError::logic("Bot 未加入目标房间"));
+    let joined = user_is_joined(&ctx.bot.user_id, room_id)?;
+    if !joined {
+        return check_room_name_preconditions(false, false);
     }
-    if classify::is_encrypted_room(room_id) {
-        return Err(encrypted_state_error());
-    }
+    // 状态事件不加密，加密房间同样允许改名（仅校验成员关系与 power levels）
 
     let power_levels = services()
         .rooms
         .state_accessor
         .power_levels(room_id)
         .map_err(map_crate_error)?;
-    if !power_levels.user_can_send_state(&ctx.bot.user_id, StateEventType::RoomName) {
-        return Err(OneBotError::forbidden("Bot 没有修改房间名称的权限"));
-    }
+    let can_send_state = power_levels.user_can_send_state(&ctx.bot.user_id, StateEventType::RoomName);
+    check_room_name_preconditions(joined, can_send_state)?;
 
     let content = to_raw_value(&RoomNameEventContent::new(room_name.to_owned()))
         .map_err(|_| OneBotError::internal("房间名称内容序列化失败"))?;
@@ -1224,6 +1260,61 @@ fn media_filename(server: &OwnedServerName, media_id: &str) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+/// 为加密房间构造待加密发送的 Matrix content。
+///
+/// 由于 `build_message_content` 在存在媒体段时要求 ResolvedMedia，这里在 resolve_media
+/// 之前显式拒绝媒体段，避免解析/发送任何明文媒体；仅保留文本、reply、mention、
+/// mention_all 与位置段。
+fn build_encrypted_message_content(draft: &ParsedMessage) -> Result<Value, OneBotError> {
+    if draft.media.is_some() {
+        return Err(encrypted_media_error());
+    }
+    build_message_content(draft, None)
+}
+
+/// 将桥接服务的成功响应转换为 OneBot `send_message` 的 data 负载。
+fn bridge_response_to_action(response: BridgeSendResponse) -> Value {
+    json!({
+        "message_id": response.event_id.as_str(),
+        "time": response.origin_server_ts as f64 / 1000.0,
+    })
+}
+
+/// 经注入的桥接客户端发送加密消息（单测使用，验证请求字段与返回值转换）。
+#[cfg(test)]
+async fn deliver_encrypted_message(
+    client: &e2ee_bridge::BridgeClient,
+    ctx: &ActionContext,
+    room_id: &OwnedRoomId,
+    content: Value,
+) -> Result<Value, OneBotError> {
+    // bot user_id 只能取自当前连接的 bot 记录，不接受客户端指定
+    let response = client
+        .send_event(&ctx.bot.user_id, room_id, "m.room.message", &content, None)
+        .await
+        .map_err(|error| map_bridge_error(&error))?;
+    Ok(bridge_response_to_action(response))
+}
+
+/// 加密房间文本类消息发送：未配置桥或配置无效时返回 34001，否则经桥接服务发送。
+async fn send_encrypted_message(
+    ctx: &ActionContext,
+    room_id: &OwnedRoomId,
+    content: Value,
+) -> Result<Value, OneBotError> {
+    // bot user_id 只能取自当前连接的 bot 记录，不接受客户端指定
+    let response = e2ee_bridge::send_bot_event(
+        &ctx.bot.user_id,
+        room_id,
+        "m.room.message",
+        content,
+        None,
+    )
+    .await
+    .map_err(|error| map_bridge_error(&error))?;
+    Ok(bridge_response_to_action(response))
+}
+
 async fn send_message(
     ctx: &ActionContext,
     params: &Map<String, Value>,
@@ -1235,7 +1326,7 @@ async fn send_message(
     let segments = protocol::parse_message_segments(message_value)?;
     let draft = parse_message_draft(&segments)?;
 
-    // 先解析目标房间（含严格分类、成员关系与加密检查）
+    // 先解析目标房间（含严格分类与成员关系）
     let room_id = match detail_type {
         SendDetailType::Private => resolve_private_target(ctx, params).await?,
         SendDetailType::Group => resolve_group_target(ctx, params).await?,
@@ -1243,7 +1334,9 @@ async fn send_message(
     };
 
     if classify::is_encrypted_room(&room_id) {
-        return Err(encrypted_message_error());
+        // 加密房间：媒体段直接拒绝（不 resolve_media），文本类消息经桥接服务发送
+        let content = build_encrypted_message_content(&draft)?;
+        return send_encrypted_message(ctx, &room_id, content).await;
     }
 
     let resolved_media = match &draft.media {
@@ -1267,9 +1360,6 @@ async fn resolve_group_target(
         "目标房间不是群组",
     )
     .await?;
-    if classify::is_encrypted_room(&room_id) {
-        return Err(encrypted_message_error());
-    }
     Ok(room_id)
 }
 
@@ -1280,9 +1370,6 @@ async fn resolve_channel_target(
     let guild_id = parse_room_id_param(params, "guild_id")?;
     let channel_id = parse_room_id_param(params, "channel_id")?;
     ensure_joined_guild_channel(ctx, &guild_id, &channel_id).await?;
-    if classify::is_encrypted_room(&channel_id) {
-        return Err(encrypted_message_error());
-    }
     Ok(channel_id)
 }
 
@@ -1305,8 +1392,8 @@ async fn resolve_private_target(
             if user_is_joined(&ctx.bot.user_id, &room_id)?
                 && user_is_joined(&peer, &room_id)?
             {
-                // 不在目标解析阶段过滤加密房间：send_message 随后会统一返回
-                // 34001 平台错误，避免把“加密私聊”误报成“私聊不存在”。
+                // 不在目标解析阶段过滤加密房间：加密私聊会由 send_message 统一
+                // 走桥接发送或返回 34001，避免误报成“私聊不存在”。
                 return Ok(room_id);
             }
         }
@@ -1339,6 +1426,7 @@ async fn append_message_pdu(
     if !user_is_joined(&ctx.bot.user_id, room_id)? {
         return Err(OneBotError::logic("Bot 未加入目标房间"));
     }
+    // 最后防线：绝不把明文 m.room.message 直接写进加密房间
     if classify::is_encrypted_room(room_id) {
         return Err(encrypted_message_error());
     }
@@ -2503,5 +2591,151 @@ mod tests {
                 "user_remark": "",
             })
         );
+    }
+
+    #[test]
+    fn encrypted_message_content_rejects_media_and_keeps_text_segments() {
+        // 媒体段（image/video/audio/file）在加密房间一律返回 34001
+        for segment in [
+            json!({"type": "image", "data": {"file_id": "ob12:aaa"}}),
+            json!({"type": "video", "data": {"file_id": "ob12:aaa"}}),
+            json!({"type": "audio", "data": {"file_id": "ob12:aaa"}}),
+            json!({"type": "file", "data": {"file_id": "ob12:aaa"}}),
+        ] {
+            let draft = parse_draft(segment).unwrap();
+            let error = build_encrypted_message_content(&draft).unwrap_err();
+            assert_eq!(error.retcode, 34001);
+            assert!(error.message.contains("媒体"));
+        }
+
+        // 文本 + reply + mention + mention_all
+        let draft = parse_draft(json!([
+            {"type": "reply", "data": {"message_id": "$orig:example.org"}},
+            {"type": "mention", "data": {"user_id": "@bob:example.org"}},
+            {"type": "mention_all", "data": {}},
+            {"type": "text", "data": {"text": "hi"}}
+        ]))
+        .unwrap();
+        let content = build_encrypted_message_content(&draft).unwrap();
+        assert_eq!(content["msgtype"], "m.text");
+        assert_eq!(content["body"], "hi");
+        assert_eq!(
+            content["m.relates_to"]["m.in_reply_to"]["event_id"],
+            "$orig:example.org"
+        );
+        assert_eq!(content["m.mentions"]["user_ids"], json!(["@bob:example.org"]));
+        assert_eq!(content["m.mentions"]["room"], true);
+
+        // 位置段允许
+        let draft = parse_draft(json!([
+            {"type": "location", "data": {"latitude": 1.5, "longitude": -2.5, "title": "某地"}}
+        ]))
+        .unwrap();
+        let content = build_encrypted_message_content(&draft).unwrap();
+        assert_eq!(content["msgtype"], "m.location");
+        assert_eq!(content["geo_uri"], "geo:1.5,-2.5");
+    }
+
+    #[test]
+    fn bridge_error_mapping_does_not_use_forbidden_retcodes() {
+        let disabled = map_bridge_error(&BridgeError::Disabled);
+        assert_eq!(disabled.retcode, 34001);
+        assert!(disabled.message.contains("加密房间不支持发送消息"));
+
+        let misconfigured = map_bridge_error(&BridgeError::Misconfigured(
+            "outbound_token 只能包含可见 ASCII 字符".to_owned(),
+        ));
+        assert_eq!(misconfigured.retcode, 34001);
+        assert!(misconfigured.message.contains("E2EE 桥接配置无效"));
+        assert!(misconfigured.message.contains("可见 ASCII"));
+
+        let network = map_bridge_error(&BridgeError::Network("x".to_owned()));
+        assert_eq!(network.retcode, 33001);
+        assert!(network.message.contains("桥接服务不可达"));
+
+        assert_eq!(
+            map_bridge_error(&BridgeError::Upstream {
+                status: 500,
+                message: "x".to_owned()
+            })
+            .retcode,
+            34001
+        );
+        assert_eq!(
+            map_bridge_error(&BridgeError::InvalidResponse("x".to_owned())).retcode,
+            34001
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_encrypted_message_sends_via_bridge_and_returns_event_info() {
+        use axum::{Json, Router, routing::post};
+        use conduit_config::E2eeBridgeConfig;
+
+        let captured = Arc::new(std::sync::Mutex::new(None::<Value>));
+        let captured_for_handler = Arc::clone(&captured);
+
+        async fn handler(
+            axum::extract::State(captured): axum::extract::State<
+                Arc<std::sync::Mutex<Option<Value>>>,
+            >,
+            Json(body): Json<Value>,
+        ) -> Json<Value> {
+            *captured.lock().unwrap() = Some(body);
+            Json(json!({
+                "event_id": "$enc:example.org",
+                "origin_server_ts": 1_700_000_002_500u64
+            }))
+        }
+
+        let app = Router::new()
+            .route("/v1/send", post(handler))
+            .with_state(captured_for_handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = E2eeBridgeConfig {
+            enabled: true,
+            base_url: format!("http://{addr}"),
+            outbound_token: "outbound-secret-token-123".to_owned(),
+            inbound_secret: "inbound-secret-token-456".to_owned(),
+            request_timeout_secs: 5,
+        };
+        let client = e2ee_bridge::BridgeClient::from_config(&cfg).unwrap();
+        let ctx = test_context();
+        let room_id = test_room();
+
+        let content = json!({"msgtype": "m.text", "body": "secret body"});
+        let result = deliver_encrypted_message(&client, &ctx, &room_id, content.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["message_id"], "$enc:example.org");
+        assert_eq!(result["time"], 1_700_000_002.5);
+
+        let sent = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(sent["bot_user_id"], ctx.bot.user_id.as_str());
+        assert_eq!(sent["room_id"], room_id.as_str());
+        assert_eq!(sent["event_type"], "m.room.message");
+        assert_eq!(sent["content"], content);
+        assert!(sent.get("idempotency_key").is_none());
+    }
+
+    fn test_room() -> OwnedRoomId {
+        RoomId::parse("!room:example.org").unwrap().to_owned()
+    }
+
+    #[test]
+    fn room_name_state_event_permissions_do_not_block_encrypted_rooms() {
+        // 改名是状态事件（不加密）：满足成员关系与权限即可，函数不包含加密状态判断
+        assert!(check_room_name_preconditions(true, true).is_ok());
+
+        let not_joined = check_room_name_preconditions(false, false).unwrap_err();
+        assert_eq!(not_joined.retcode, 35001);
+
+        let forbidden = check_room_name_preconditions(true, false).unwrap_err();
+        assert_eq!(forbidden.retcode, 34002);
     }
 }

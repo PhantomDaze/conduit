@@ -45,6 +45,20 @@ use crate::{
 
 use super::state_compressor::CompressedStateEvent;
 
+/// 向已加密房间发送明文 `m.room.message` 时返回的统一错误文案。
+pub const PLAINTEXT_MESSAGE_IN_ENCRYPTED_ROOM_ERROR: &str =
+    "Cannot send unencrypted m.room.message to an encrypted room";
+
+/// 判断事件类型与房间加密状态是否属于禁止的“向加密房间发送明文 m.room.message”。
+///
+/// 正常加密客户端发送 `m.room.encrypted`、未加密房间发送 `m.room.message` 均允许。
+pub fn is_plaintext_message_in_encrypted_room(
+    event_type: &TimelineEventType,
+    room_encrypted: bool,
+) -> bool {
+    room_encrypted && *event_type == TimelineEventType::RoomMessage
+}
+
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum PduCount {
     Backfilled(u64),
@@ -675,6 +689,9 @@ impl Service {
         // 不在这里 await，避免在持有房间 state_lock 时引入死锁或阻塞主流程。
         services().onebot.on_pdu(pdu);
 
+        // Todo 集成事件挂接：同样只做非阻塞入队，由命令 worker 过滤并处理 !todo 命令。
+        services().todo.on_pdu(pdu);
+
         Ok(pdu_id)
     }
 
@@ -1004,6 +1021,21 @@ impl Service {
         room_id: &RoomId,
         state_lock: &MutexGuard<'_, ()>, // Take mutex guard to make sure users get the room state mutex
     ) -> Result<OwnedEventId> {
+        // 第二道防线：拒绝向已加密房间写入明文 m.room.message（覆盖客户端与内部所有写入路径）。
+        // 正常加密客户端发送的 m.room.encrypted、未加密房间的 m.room.message 不受影响。
+        if pdu_builder.event_type == TimelineEventType::RoomMessage
+            && services()
+                .rooms
+                .state_accessor
+                .room_state_get(room_id, &StateEventType::RoomEncryption, "")?
+                .is_some()
+        {
+            return Err(Error::BadRequest(
+                ErrorKind::Forbidden,
+                PLAINTEXT_MESSAGE_IN_ENCRYPTED_ROOM_ERROR,
+            ));
+        }
+
         let (pdu, pdu_json) =
             self.create_hash_and_sign_event(pdu_builder, sender, Some((room_id, state_lock)))?;
 
@@ -1449,5 +1481,32 @@ mod tests {
         assert!(PduCount::Backfilled(2) < PduCount::Backfilled(1));
         assert!(PduCount::Normal(1) > PduCount::Backfilled(1));
         assert!(PduCount::Backfilled(1) < PduCount::Normal(1));
+    }
+
+    #[test]
+    fn plaintext_guard_only_blocks_room_message_in_encrypted_room() {
+        assert!(is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomMessage,
+            true
+        ));
+        // 未加密房间的明文消息正常
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomMessage,
+            false
+        ));
+        // 加密客户端发送的 m.room.encrypted 允许
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomEncrypted,
+            true
+        ));
+        // 状态事件（如改名、加密状态本身）不受影响
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomName,
+            true
+        ));
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomEncryption,
+            true
+        ));
     }
 }

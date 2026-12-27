@@ -1,7 +1,13 @@
 use crate::{
     Error, Result, Ruma,
     api::UserOrAppserviceInfo,
-    service::{pdu::PduBuilder, rooms::timeline::PduCount},
+    service::{
+        pdu::PduBuilder,
+        rooms::timeline::{
+            PLAINTEXT_MESSAGE_IN_ENCRYPTED_ROOM_ERROR, PduCount,
+            is_plaintext_message_in_encrypted_room,
+        },
+    },
     services, utils,
 };
 use ruma::{
@@ -46,13 +52,29 @@ pub async fn send_message_event_route(
     );
     let state_lock = mutex_state.lock().await;
 
+    let event_type: TimelineEventType = body.event_type.to_string().into();
+
     // Forbid m.room.encrypted if encryption is disabled
-    if TimelineEventType::RoomEncrypted == body.event_type.to_string().into()
+    if TimelineEventType::RoomEncrypted == event_type
         && !services().globals.allow_encryption()
     {
         return Err(Error::BadRequest(
             ErrorKind::Forbidden,
             "Encryption has been disabled",
+        ));
+    }
+
+    // 第二道防线：已加密房间拒绝明文 m.room.message，避免客户端/桥接 SDK 在
+    // 房间加密状态查询失败时静默写入明文；加密客户端发送的 m.room.encrypted 正常放行。
+    let room_encrypted = services()
+        .rooms
+        .state_accessor
+        .room_state_get(&body.room_id, &StateEventType::RoomEncryption, "")?
+        .is_some();
+    if is_plaintext_message_in_encrypted_room(&event_type, room_encrypted) {
+        return Err(Error::BadRequest(
+            ErrorKind::Forbidden,
+            PLAINTEXT_MESSAGE_IN_ENCRYPTED_ROOM_ERROR,
         ));
     }
 
@@ -290,4 +312,50 @@ pub async fn get_message_events_route(
     */
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_message_guard_rejects_only_encrypted_room_message() {
+        // 已加密房间的明文 m.room.message：拒绝
+        assert!(is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomMessage,
+            true
+        ));
+        // 未加密房间的 m.room.message：允许
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomMessage,
+            false
+        ));
+        // 加密客户端发送的 m.room.encrypted：允许
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomEncrypted,
+            true
+        ));
+        // 其它事件类型（含状态事件）：不受影响
+        assert!(!is_plaintext_message_in_encrypted_room(
+            &TimelineEventType::RoomName,
+            true
+        ));
+        let response = Error::BadRequest(
+            ErrorKind::Forbidden,
+            PLAINTEXT_MESSAGE_IN_ENCRYPTED_ROOM_ERROR,
+        )
+        .to_response();
+        match response.0 {
+            ruma::api::client::uiaa::UiaaResponse::MatrixError(error) => {
+                assert_eq!(error.status_code, http::StatusCode::FORBIDDEN);
+                match error.body {
+                    ruma::api::error::ErrorBody::Standard(body) => {
+                        assert_eq!(body.kind, ErrorKind::Forbidden);
+                    }
+                    _ => panic!("期望 Standard 错误体"),
+                }
+            }
+            _ => panic!("期望 MatrixError 响应"),
+        }
+    }
 }

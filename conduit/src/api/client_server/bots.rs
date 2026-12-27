@@ -22,7 +22,7 @@ use axum::{
 };
 use http::{HeaderMap, StatusCode, header};
 use ruma::{
-    OwnedRoomId, OwnedUserId, RoomId,
+    OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId,
     api::error::ErrorKind,
     profile::ProfileFieldValue,
 };
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error,
-    service::bots::{BotRecord, CreatedBot, validate_bot_name},
+    service::bots::{BotDeviceCredentials, BotRecord, CreatedBot, validate_bot_name},
     services,
 };
 
@@ -143,6 +143,48 @@ struct BotListResponse {
 struct RotateKeyResponse {
     app_id: String,
     api_key: String,
+}
+
+/// 创建/轮换 bot device 响应体（`access_token` 只在此时返回）。
+///
+/// 手写 `Debug` 对 `access_token` 脱敏，避免调试输出泄露明文。
+#[derive(Serialize)]
+struct BotDeviceResponse {
+    user_id: OwnedUserId,
+    device_id: OwnedDeviceId,
+    access_token: String,
+}
+
+impl std::fmt::Debug for BotDeviceResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotDeviceResponse")
+            .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
+            .field(
+                "access_token",
+                &if self.access_token.is_empty() {
+                    "not set"
+                } else {
+                    "set (redacted)"
+                },
+            )
+            .finish()
+    }
+}
+
+impl From<BotDeviceCredentials> for BotDeviceResponse {
+    fn from(credentials: BotDeviceCredentials) -> Self {
+        let BotDeviceCredentials {
+            user_id,
+            device_id,
+            access_token,
+        } = credentials;
+        Self {
+            user_id,
+            device_id,
+            access_token,
+        }
+    }
 }
 
 /// 待处理邀请列表响应体。
@@ -290,6 +332,17 @@ fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .expect("响应头均为静态合法值")
+}
+
+/// 构造带 `Cache-Control: no-store` 的 JSON 响应（含明文凭据的端点使用）。
+fn json_response_no_store<T: Serialize>(status: StatusCode, payload: &T) -> Response {
+    let body = serde_json::to_vec(payload).expect("JSON 响应序列化不应失败");
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(body))
         .expect("响应头均为静态合法值")
 }
@@ -475,6 +528,34 @@ fn parse_room_id(raw: &str) -> Result<OwnedRoomId, BotHttpError> {
     RoomId::parse(raw).map_err(|_| BotHttpError::invalid_param("Invalid room_id"))
 }
 
+/// 校验路径参数中的 device_id。
+///
+/// Matrix device_id 是不透明字符串，但这里拒绝空值、超过 255 字节与控制字符，
+/// 避免把明显的畸形路径参数转发到设备存储层。
+fn parse_device_id(raw: &str) -> Result<OwnedDeviceId, BotHttpError> {
+    if raw.is_empty() || raw.len() > 255 || raw.chars().any(char::is_control) {
+        return Err(BotHttpError::invalid_param("Invalid device_id"));
+    }
+    Ok(OwnedDeviceId::from(raw))
+}
+
+/// `POST /bots/{app_id}/device` 请求体原始结构（整个 body 可选）。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCreateDeviceRequest {
+    #[serde(default)]
+    display_name: Option<String>,
+}
+
+/// 解析可选 body；空 body 视为 `display_name = None`。
+fn parse_create_device_request(bytes: &[u8]) -> Result<Option<String>, BotHttpError> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    let raw: RawCreateDeviceRequest = parse_json_body(bytes)?;
+    Ok(raw.display_name)
+}
+
 /// 把 axum 的 `PathRejection`（例如非法 UTF-8 percent-encoding）统一映射为 JSON 错误。
 fn parse_path<T>(result: Result<Path<T>, PathRejection>) -> Result<T, BotHttpError> {
     result
@@ -608,6 +689,82 @@ pub async fn bot_admin_rotate_key_route(
                 app_id: bot.app_id,
                 api_key,
             },
+        ),
+        Err(error) => error_response(error),
+    }
+}
+
+/// `POST /_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/device`
+///
+/// 可选请求体 `{"display_name":"..."}`；成功返回 201 与一次性 `access_token`。
+pub async fn bot_admin_create_device_route(
+    Extension(_admin): Extension<BotAdminUser>,
+    app_id: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let app_id = match parse_path(app_id) {
+        Ok(app_id) => app_id,
+        Err(error) => return error.into_response(),
+    };
+    let bytes = match read_body(body) {
+        Ok(bytes) => bytes,
+        Err(error) => return error.into_response(),
+    };
+    let display_name = match parse_create_device_request(&bytes) {
+        Ok(display_name) => display_name,
+        Err(error) => return error.into_response(),
+    };
+    match services()
+        .bots
+        .create_bot_device(&app_id, display_name)
+    {
+        Ok(credentials) => json_response_no_store(
+            StatusCode::CREATED,
+            &BotDeviceResponse::from(credentials),
+        ),
+        Err(error) => error_response(error),
+    }
+}
+
+/// `DELETE /_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/device/{device_id}`
+pub async fn bot_admin_delete_device_route(
+    Extension(_admin): Extension<BotAdminUser>,
+    params: Result<Path<(String, String)>, PathRejection>,
+) -> Response {
+    let (app_id, raw_device_id) = match parse_path(params) {
+        Ok(params) => params,
+        Err(error) => return error.into_response(),
+    };
+    let device_id = match parse_device_id(&raw_device_id) {
+        Ok(device_id) => device_id,
+        Err(error) => return error.into_response(),
+    };
+    match services().bots.delete_bot_device(&app_id, &device_id) {
+        Ok(()) => json_response(StatusCode::OK, &EmptyResponse {}),
+        Err(error) => error_response(error),
+    }
+}
+
+/// `POST /_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/device/{device_id}/rotate-token`
+pub async fn bot_admin_rotate_device_token_route(
+    Extension(_admin): Extension<BotAdminUser>,
+    params: Result<Path<(String, String)>, PathRejection>,
+) -> Response {
+    let (app_id, raw_device_id) = match parse_path(params) {
+        Ok(params) => params,
+        Err(error) => return error.into_response(),
+    };
+    let device_id = match parse_device_id(&raw_device_id) {
+        Ok(device_id) => device_id,
+        Err(error) => return error.into_response(),
+    };
+    match services()
+        .bots
+        .rotate_bot_device_token(&app_id, &device_id)
+    {
+        Ok(credentials) => json_response_no_store(
+            StatusCode::OK,
+            &BotDeviceResponse::from(credentials),
         ),
         Err(error) => error_response(error),
     }
@@ -1434,5 +1591,104 @@ mod tests {
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.content_type, "application/json");
         assert_eq!(response.json, json!({}));
+    }
+
+    #[test]
+    fn parse_create_device_request_accepts_optional_body() {
+        assert_eq!(parse_create_device_request(b"").unwrap(), None);
+        assert_eq!(parse_create_device_request(b"   \n").unwrap(), None);
+        assert_eq!(
+            parse_create_device_request(br#"{}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_create_device_request(br#"{"display_name":null}"#).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_create_device_request(br#"{"display_name":"  Phone  "}"#).unwrap(),
+            Some("  Phone  ".to_owned())
+        );
+
+        for bad in [
+            b"not json".as_slice(),
+            b"[]",
+            b"\"text\"",
+            br#"{"unknown":true}"#,
+            br#"{"display_name":123}"#,
+        ] {
+            let error = parse_create_device_request(bad).unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert_eq!(error.errcode, "M_BAD_JSON");
+        }
+    }
+
+    #[test]
+    fn parse_device_id_accepts_valid_and_rejects_invalid() {
+        assert_eq!(parse_device_id("DEVICE1234").unwrap().as_str(), "DEVICE1234");
+        let too_long = "d".repeat(256);
+        for bad in ["", "bad\0device", too_long.as_str()] {
+            let error = parse_device_id(bad).unwrap_err();
+            assert_bot_error(
+                &error,
+                StatusCode::BAD_REQUEST,
+                "M_INVALID_PARAM",
+                "Invalid device_id",
+            );
+        }
+    }
+
+    #[test]
+    fn bot_device_response_debug_redacts_access_token() {
+        let response = BotDeviceResponse {
+            user_id: UserId::parse("@bot_123456789012:example.org").unwrap().to_owned(),
+            device_id: OwnedDeviceId::from("DEVICE1234"),
+            access_token: "secret-access-token-value-123456".to_owned(),
+        };
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("secret-access-token-value-123456"));
+        assert!(debug.contains("redacted"));
+        assert!(debug.contains("DEVICE1234"));
+    }
+
+    #[tokio::test]
+    async fn device_credentials_response_is_json_with_no_store() {
+        let credentials = BotDeviceCredentials {
+            user_id: UserId::parse("@bot_123456789012:example.org").unwrap(),
+            device_id: OwnedDeviceId::from("DEVICE1234"),
+            access_token: "secret-access-token-value-123456".to_owned(),
+        };
+        let response = json_response_no_store(
+            StatusCode::CREATED,
+            &BotDeviceResponse::from(credentials),
+        );
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let response = read_response(response).await;
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(response.json["user_id"], "@bot_123456789012:example.org");
+        assert_eq!(response.json["device_id"], "DEVICE1234");
+        assert_eq!(response.json["access_token"], "secret-access-token-value-123456");
+    }
+
+    #[test]
+    fn device_response_conversion_contains_only_expected_fields() {
+        let credentials = BotDeviceCredentials {
+            user_id: UserId::parse("@bot_123456789012:example.org").unwrap(),
+            device_id: OwnedDeviceId::from("DEVICE1234"),
+            access_token: "token".to_owned(),
+        };
+        let value = serde_json::to_value(BotDeviceResponse::from(credentials)).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object.len(), 3);
+        assert!(object.contains_key("user_id"));
+        assert!(object.contains_key("device_id"));
+        assert!(object.contains_key("access_token"));
     }
 }

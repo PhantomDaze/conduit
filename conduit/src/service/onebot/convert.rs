@@ -107,12 +107,20 @@ fn media_source(content: &Value) -> MediaSource<'_> {
 }
 
 /// 追加媒体段；非法/缺失 url 或加密不可用时降级为 text 占位。
+///
+/// `from_bridge = true` 表示内容来自 E2EE 桥接服务解密事件：v1 不支持加密媒体，
+/// 即使 content 中带有 mxc URL（可能仍是密文地址）也一律输出占位文本，不生成 file_id。
 fn push_media_segment(
     segments: &mut Vec<Value>,
     content: &Value,
     seg_type: &str,
     placeholder: &str,
+    from_bridge: bool,
 ) -> Result<(), OneBotError> {
+    if from_bridge {
+        segments.push(segment("text", json!({ "text": "[加密附件不可用]" })));
+        return Ok(());
+    }
     match media_source(content) {
         MediaSource::Mxc(uri) => {
             let file_id = encode_file_id(uri)?;
@@ -156,10 +164,33 @@ fn parse_geo_uri(content: &Value) -> Option<(f64, f64)> {
 /// 将 Matrix 消息内容转换为 OneBot 消息段与 alt_message。
 ///
 /// 返回 `Ok(None)` 表示该内容不应生成消息（例如编辑事件，由调用方另行处理）。
+#[allow(dead_code)] // 公开辅助函数，供测试与外部复用
 pub fn content_to_message(
+    content: &Value,
+    bot_user_id: &str,
+    reply_sender: Option<&str>,
+) -> Result<Option<ConvertedMessage>, OneBotError> {
+    content_to_message_with_bridge(content, bot_user_id, reply_sender, false)
+}
+
+/// 将 E2EE 桥接服务解密后的 Matrix 消息内容转换为 OneBot 消息段。
+///
+/// 与 [`content_to_message`] 的唯一区别：所有媒体类型（image/audio/voice/video/file）
+/// 均输出 `[加密附件不可用]` 占位文本，绝不把可能仍是密文的 mxc URL 编码为 file_id。
+#[allow(dead_code)] // 公开辅助函数，供测试与外部复用
+pub fn content_to_message_from_bridge(
+    content: &Value,
+    bot_user_id: &str,
+    reply_sender: Option<&str>,
+) -> Result<Option<ConvertedMessage>, OneBotError> {
+    content_to_message_with_bridge(content, bot_user_id, reply_sender, true)
+}
+
+fn content_to_message_with_bridge(
     content: &Value,
     _bot_user_id: &str,
     reply_sender: Option<&str>,
+    from_bridge: bool,
 ) -> Result<Option<ConvertedMessage>, OneBotError> {
     let Some(obj) = content.as_object() else {
         return Ok(None);
@@ -212,22 +243,22 @@ pub fn content_to_message(
             }
         }
         Some("m.image") => {
-            push_media_segment(&mut segments, content, "image", "[图片]")?;
+            push_media_segment(&mut segments, content, "image", "[图片]", from_bridge)?;
         }
         Some("m.audio") | Some("m.voice") => {
             let is_voice = msgtype == Some("m.voice")
                 || obj.contains_key("org.matrix.msc3245.voice");
             if is_voice {
-                push_media_segment(&mut segments, content, "voice", "[语音]")?;
+                push_media_segment(&mut segments, content, "voice", "[语音]", from_bridge)?;
             } else {
-                push_media_segment(&mut segments, content, "audio", "[音频]")?;
+                push_media_segment(&mut segments, content, "audio", "[音频]", from_bridge)?;
             }
         }
         Some("m.video") => {
-            push_media_segment(&mut segments, content, "video", "[视频]")?;
+            push_media_segment(&mut segments, content, "video", "[视频]", from_bridge)?;
         }
         Some("m.file") => {
-            push_media_segment(&mut segments, content, "file", "[文件]")?;
+            push_media_segment(&mut segments, content, "file", "[文件]", from_bridge)?;
         }
         Some("m.location") => {
             if let Some((latitude, longitude)) = parse_geo_uri(content) {
@@ -330,6 +361,64 @@ pub fn convert_message_event(
     bot_user_id: &str,
     reply_sender: Option<&str>,
 ) -> Option<Value> {
+    convert_message_event_with_bridge(
+        event_id,
+        room_id,
+        sender,
+        timestamp_ms,
+        event_type,
+        content,
+        kind,
+        bot_user_id,
+        reply_sender,
+        false,
+    )
+}
+
+/// 将 E2EE 桥接解密后的 `m.room.message`（非编辑）转换为 OneBot message 事件。
+///
+/// 媒体内容按 bridge 策略输出占位文本；其余字段与明文 PDU 路径一致。
+#[allow(clippy::too_many_arguments)]
+pub fn convert_message_event_from_bridge(
+    event_id: &str,
+    room_id: &str,
+    sender: &str,
+    timestamp_ms: u64,
+    content: &Value,
+    kind: &RoomKind,
+    bot_user_id: &str,
+    reply_sender: Option<&str>,
+) -> Option<Value> {
+    convert_message_event_with_bridge(
+        event_id,
+        room_id,
+        sender,
+        timestamp_ms,
+        ALLOWED_BRIDGE_EVENT_TYPE,
+        content,
+        kind,
+        bot_user_id,
+        reply_sender,
+        true,
+    )
+}
+
+/// 桥接解密事件 v1 唯一允许的事件类型。
+const ALLOWED_BRIDGE_EVENT_TYPE: &str = "m.room.message";
+
+#[allow(clippy::too_many_arguments)]
+fn convert_message_event_with_bridge(
+    event_id: &str,
+    room_id: &str,
+    sender: &str,
+    timestamp_ms: u64,
+    event_type: &str,
+    content: &Value,
+    kind: &RoomKind,
+    bot_user_id: &str,
+    reply_sender: Option<&str>,
+    from_bridge: bool,
+) -> Option<Value> {
     // 加密事件不转换（无法解密）
     if event_type == "m.room.encrypted" {
         return None;
@@ -347,7 +436,8 @@ pub fn convert_message_event(
         return None;
     }
 
-    let converted = content_to_message(content, bot_user_id, reply_sender).ok()??;
+    let converted = content_to_message_with_bridge(content, bot_user_id, reply_sender, from_bridge)
+        .ok()??;
 
     let (detail_type, mut extra) = match kind {
         RoomKind::Private { .. } => ("private", Map::new()),
@@ -385,6 +475,56 @@ pub fn convert_edit_event(
     bot_user_id: &str,
     reply_sender: Option<&str>,
 ) -> Option<Value> {
+    convert_edit_event_with_bridge(
+        event_id,
+        room_id,
+        sender,
+        timestamp_ms,
+        content,
+        kind,
+        bot_user_id,
+        reply_sender,
+        false,
+    )
+}
+
+/// 将 E2EE 桥接解密后的编辑事件（`m.replace`）转换为 `matrix.message_edit` notice。
+#[allow(clippy::too_many_arguments)]
+pub fn convert_edit_event_from_bridge(
+    event_id: &str,
+    room_id: &str,
+    sender: &str,
+    timestamp_ms: u64,
+    content: &Value,
+    kind: &RoomKind,
+    bot_user_id: &str,
+    reply_sender: Option<&str>,
+) -> Option<Value> {
+    convert_edit_event_with_bridge(
+        event_id,
+        room_id,
+        sender,
+        timestamp_ms,
+        content,
+        kind,
+        bot_user_id,
+        reply_sender,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_edit_event_with_bridge(
+    event_id: &str,
+    room_id: &str,
+    sender: &str,
+    timestamp_ms: u64,
+    content: &Value,
+    kind: &RoomKind,
+    bot_user_id: &str,
+    reply_sender: Option<&str>,
+    from_bridge: bool,
+) -> Option<Value> {
     if sender == bot_user_id || matches!(kind, RoomKind::Guild) {
         return None;
     }
@@ -392,7 +532,9 @@ pub fn convert_edit_event(
     let relates = content.get("m.relates_to")?;
     let replaces = relates.get("event_id")?.as_str()?;
     let new_content = content.get("m.new_content")?;
-    let converted = content_to_message(new_content, bot_user_id, reply_sender).ok()??;
+    let converted =
+        content_to_message_with_bridge(new_content, bot_user_id, reply_sender, from_bridge)
+            .ok()??;
 
     let mut extra = Map::new();
     extra.insert("message_id".to_string(), json!(event_id));
@@ -1623,5 +1765,114 @@ mod tests {
         assert_eq!(media, "media_42");
         // 确认使用 base64url 无填充
         assert_eq!(file_id, format!("ob12:{}", URL_SAFE_NO_PAD.encode(b"mxc://example.org/media_42")));
+    }
+
+    #[test]
+    fn bridge_text_conversion_matches_plaintext_pdu() {
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "hello",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$orig"}},
+            "m.mentions": {"user_ids": [TARGET], "room": true}
+        });
+        let plain = convert_message_event(
+            "$ev", ROOM, SENDER, 1000, "m.room.message", &content,
+            &RoomKind::Group, BOT, Some(SENDER),
+        )
+        .unwrap();
+        let bridge = convert_message_event_from_bridge(
+            "$ev", ROOM, SENDER, 1000, &content, &RoomKind::Group, BOT, Some(SENDER),
+        )
+        .unwrap();
+        assert_eq!(plain, bridge);
+        assert_eq!(bridge["message"][0]["type"], "reply");
+        assert_eq!(bridge["message"][1]["type"], "mention");
+        assert_eq!(bridge["message"][2]["type"], "mention_all");
+        assert_eq!(bridge["message"][3]["type"], "text");
+    }
+
+    #[test]
+    fn bridge_edit_conversion_matches_plaintext_edit() {
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "* 修改后",
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$orig"},
+            "m.new_content": {"msgtype": "m.text", "body": "修改后"}
+        });
+        let plain = convert_edit_event(
+            "$edit", ROOM, SENDER, 5000, &content, &RoomKind::Group, BOT, None,
+        )
+        .unwrap();
+        let bridge = convert_edit_event_from_bridge(
+            "$edit", ROOM, SENDER, 5000, &content, &RoomKind::Group, BOT, None,
+        )
+        .unwrap();
+        assert_eq!(plain, bridge);
+    }
+
+    #[test]
+    fn bridge_media_uses_placeholder_and_never_encodes_file_id() {
+        let media_cases = [
+            (json!({"msgtype":"m.image","body":"a.png","url":"mxc://example.org/plain","file":{"url":"mxc://example.org/cipher","key":"k","iv":"i","hashes":{"sha256":"h"}}}), "image"),
+            (json!({"msgtype":"m.file","file":{"url":"mxc://example.org/cipher","key":"k","iv":"i"}}), "file"),
+            (json!({"msgtype":"m.audio","file":{"url":"mxc://example.org/cipher","key":"k","iv":"i"}}), "audio"),
+            (json!({"msgtype":"m.video","file":{"url":"mxc://example.org/cipher","key":"k","iv":"i"}}), "video"),
+            (json!({"msgtype":"m.voice","file":{"url":"mxc://example.org/cipher"}}), "voice"),
+        ];
+
+        for (content, expected_plain_type) in media_cases {
+            // 桥接来源：统一占位文本，绝不产生 file_id
+            let bridge = content_to_message_from_bridge(&content, BOT, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                bridge.segments,
+                vec![json!({"type":"text","data":{"text":"[加密附件不可用]"}})],
+                "content={content}"
+            );
+            assert_eq!(bridge.alt_message, "[加密附件不可用]");
+
+            // 明文 PDU 路径行为不变：仍按原逻辑编码 mxc URL
+            let plain = content_to_message(&content, BOT, None).unwrap().unwrap();
+            assert_eq!(plain.segments[0]["type"], expected_plain_type);
+            assert!(plain.segments[0]["data"]["file_id"].is_string());
+        }
+
+        // 编辑内容的 m.new_content 为加密媒体时同样输出占位
+        let edit = json!({
+            "msgtype":"m.image",
+            "body":"* a.png",
+            "m.relates_to":{"rel_type":"m.replace","event_id":"$orig"},
+            "m.new_content":{
+                "msgtype":"m.image",
+                "body":"a.png",
+                "file":{"url":"mxc://example.org/cipher","key":"k","iv":"i"}
+            }
+        });
+        let bridge = convert_edit_event_from_bridge(
+            "$edit", ROOM, SENDER, 5000, &edit, &RoomKind::Group, BOT, None,
+        )
+        .unwrap();
+        assert_eq!(
+            bridge["message"],
+            json!([{"type":"text","data":{"text":"[加密附件不可用]"}}])
+        );
+
+        // 桥接来源的 location 不属于媒体，正常转换
+        let location = json!({
+            "msgtype":"m.location",
+            "body":"某地",
+            "geo_uri":"geo:1.5,-2.5"
+        });
+        let bridge = convert_message_event_from_bridge(
+            "$loc", ROOM, SENDER, 1000, &location, &private(), BOT, None,
+        )
+        .unwrap();
+        let plain = convert_message_event(
+            "$loc", ROOM, SENDER, 1000, "m.room.message", &location, &private(), BOT, None,
+        )
+        .unwrap();
+        assert_eq!(bridge, plain);
+        assert_eq!(bridge["message"][0]["type"], "location");
     }
 }

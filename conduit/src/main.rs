@@ -45,7 +45,7 @@ use tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: Jemalloc = Jemalloc;
 
-static SUB_TABLES: [&str; 4] = ["well_known", "tls", "media", "ai"]; // Not doing `proxy` cause setting that with env vars would be a pain
+static SUB_TABLES: [&str; 6] = ["well_known", "tls", "media", "ai", "todo", "e2ee_bridge"]; // Not doing `proxy` cause setting that with env vars would be a pain
 
 // Yeah, I know it's terrible, but since it seems the container users dont want syntax like A[B][C]="...",
 // this is what we have to deal with. Also see: https://github.com/SergioBenitez/Figment/issues/12#issuecomment-801449465
@@ -510,6 +510,19 @@ fn routes(config: &Config) -> Router {
                 )))
                 .route_layer(axum::middleware::from_fn(client_server::ai_ocr_guard)),
         )
+        // NeBoer Todo 集成 API：仅 Matrix 用户 token 可用，鉴权 guard 先于 body 解析，
+        // assign 单独限制 body 大小
+        .route(
+            "/_matrix/client/unstable/im.neboer.todo/context",
+            get(client_server::todo_context_route)
+                .route_layer(axum::middleware::from_fn(client_server::todo_api_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.todo/assign",
+            post(client_server::todo_assign_route)
+                .layer(DefaultBodyLimit::max(client_server::TODO_API_BODY_LIMIT))
+                .route_layer(axum::middleware::from_fn(client_server::todo_api_guard)),
+        )
         // NeBoer Bot 管理 API：仅管理员可访问，鉴权 guard 先于 body 解析，写请求单独限制 body 大小
         .route(
             "/_matrix/client/unstable/im.neboer.bot/admin/bots",
@@ -536,6 +549,22 @@ fn routes(config: &Config) -> Router {
                 .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
         )
         .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/device",
+            post(client_server::bot_admin_create_device_route)
+                .layer(DefaultBodyLimit::max(client_server::BOT_ADMIN_BODY_LIMIT))
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/device/{device_id}",
+            delete(client_server::bot_admin_delete_device_route)
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/device/{device_id}/rotate-token",
+            post(client_server::bot_admin_rotate_device_token_route)
+                .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        .route(
             "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/invites",
             get(client_server::bot_admin_list_invites_route)
                 .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
@@ -549,6 +578,14 @@ fn routes(config: &Config) -> Router {
             "/_matrix/client/unstable/im.neboer.bot/admin/bots/{app_id}/invites/{room_id}/reject",
             post(client_server::bot_admin_reject_invite_route)
                 .route_layer(axum::middleware::from_fn(client_server::bot_admin_guard)),
+        )
+        // NeBoer E2EE 桥接服务回调端点：共享密钥鉴权（guard 先于 body 解析），
+        // 不要求 Matrix 用户 token，也不对外开放 CORS 头
+        .route(
+            "/_neboer/e2ee-bridge/event",
+            post(client_server::e2ee_bridge_event_route)
+                .layer(DefaultBodyLimit::max(client_server::E2EE_BRIDGE_BODY_LIMIT))
+                .route_layer(axum::middleware::from_fn(client_server::e2ee_bridge_guard)),
         )
         // NeBoer OneBot V12 正向 WebSocket 网关与短期签名文件下载端点
         // （握手鉴权在 upgrade 前完成，不与 Matrix 用户 token 混用）
