@@ -1,5 +1,9 @@
 use crate::Result;
-use ruma::{OwnedUserId, RoomId, UserId, events::receipt::ReceiptEvent, serde::Raw};
+use ruma::{
+    OwnedUserId, RoomId, UserId,
+    events::receipt::{ReceiptEvent, ReceiptThread},
+    serde::Raw,
+};
 
 pub trait Data: Send + Sync {
     /// Replaces the previous read receipt.
@@ -26,12 +30,28 @@ pub trait Data: Send + Sync {
             > + 'a,
     >;
 
-    /// Sets a private read marker at `count`.
-    fn private_read_set(&self, room_id: &RoomId, user_id: &UserId, count: u64) -> Result<()>;
+    /// Sets a private read marker at `count` for the given thread category.
+    fn private_read_set(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+        thread: &ReceiptThread,
+        count: u64,
+    ) -> Result<()>;
 
-    /// Returns the private read marker.
-    fn private_read_get(&self, room_id: &RoomId, user_id: &UserId) -> Result<Option<u64>>;
+    /// Returns the private read marker for the given thread category.
+    fn private_read_get(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+        thread: &ReceiptThread,
+    ) -> Result<Option<u64>>;
 
-    /// Returns the count of the last typing update in this room.
-    fn last_privateread_update(&self, user_id: &UserId, room_id: &RoomId) -> Result<u64>;
+    /// Returns the count of the last private read update for the given thread category.
+    fn last_privateread_update(
+        &self,
+        user_id: &UserId,
+        room_id: &RoomId,
+        thread: &ReceiptThread,
+    ) -> Result<u64>;
 }

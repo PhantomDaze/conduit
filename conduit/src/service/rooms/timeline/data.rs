@@ -87,6 +87,7 @@ pub trait Data: Send + Sync {
     fn increment_notification_counts(
         &self,
         room_id: &RoomId,
+        thread_root: Option<&EventId>,
         notifies: Vec<OwnedUserId>,
         highlights: Vec<OwnedUserId>,
     ) -> Result<()>;

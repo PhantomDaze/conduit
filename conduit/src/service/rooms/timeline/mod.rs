@@ -17,6 +17,7 @@ use ruma::{
     events::{
         GlobalAccountDataEventType, StateEventType, TimelineEventType,
         push_rules::PushRulesEvent,
+        receipt::ReceiptThread,
         relation::Reply,
         room::{
             canonical_alias::RoomCanonicalAliasEventContent, create::RoomCreateEventContent,
@@ -283,6 +284,17 @@ impl Service {
         );
         let insert_lock = mutex_insert.lock().await;
 
+        // 判断该事件是否属于线程（含最多 3 跳的间接关系），以便按线程记录隐式已读/未读。
+        // 主时间线事件使用 `Main`（只清主时间线未读）；`Unthreaded` 仅保留给旧客户端回执语义。
+        let thread_root = services()
+            .rooms
+            .threads
+            .thread_root_for_content(&pdu.room_id(), pdu.content.get())?;
+        let read_thread = thread_root
+            .clone()
+            .map(ReceiptThread::Thread)
+            .unwrap_or(ReceiptThread::Main);
+
         let count1 = services().globals.next_count()?;
         // Mark as read first so the sending client doesn't get a notification even if appending
         // fails
@@ -290,11 +302,11 @@ impl Service {
             .rooms
             .edus
             .read_receipt
-            .private_read_set(&pdu.room_id(), &pdu.sender, count1)?;
+            .private_read_set(&pdu.room_id(), &pdu.sender, &read_thread, count1)?;
         services()
             .rooms
             .user
-            .reset_notification_counts(&pdu.sender, &pdu.room_id())?;
+            .reset_notification_counts_for_thread(&pdu.sender, &pdu.room_id(), &read_thread)?;
 
         let count2 = services().globals.next_count()?;
         let mut pdu_id = shortroomid.to_be_bytes().to_vec();
@@ -399,8 +411,12 @@ impl Service {
                 }
             }
 
-            self.db
-                .increment_notification_counts(&pdu.room_id(), notifies, highlights)?;
+            self.db.increment_notification_counts(
+                &pdu.room_id(),
+                thread_root.as_deref(),
+                notifies,
+                highlights,
+            )?;
         }
 
         match pdu.kind {
@@ -599,10 +615,14 @@ impl Service {
                     }
                 }
                 Relation::Thread(thread) => {
-                    services()
-                        .rooms
-                        .threads
-                        .add_to_thread(&thread.event_id, pdu)?;
+                    // 仅当线程根已通过房间/存在性校验时才计入线程；伪造/跨房间/
+                    // 非法的根按主时间线事件处理，避免污染线程元数据与计数 key。
+                    if thread_root.as_ref() == Some(&thread.event_id) {
+                        services()
+                            .rooms
+                            .threads
+                            .add_to_thread(&thread.event_id, pdu)?;
+                    }
                 }
                 _ => {} // TODO: Aggregate other types
             }
@@ -1508,5 +1528,261 @@ mod tests {
             &TimelineEventType::RoomEncryption,
             true
         ));
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod implicit_read_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use ruma::{
+        EventId, OwnedEventId, RoomId, UserId,
+        events::{TimelineEventType, receipt::ReceiptThread},
+        room_id, uint, user_id,
+    };
+    use serde_json::{Value, json};
+
+    use crate::{
+        PduEvent,
+        service::{pdu::EventHash, rooms::user::ThreadNotificationCounts},
+        services,
+        test_utils::ensure_test_services,
+        utils,
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn unique_event_id() -> OwnedEventId {
+        let sequence = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
+        EventId::parse(format!("$timeline-read-test-{sequence}:example.org"))
+            .expect("valid event id")
+            .to_owned()
+    }
+
+    async fn append_message(
+        room_id: &RoomId,
+        sender: &UserId,
+        content: Value,
+    ) -> OwnedEventId {
+        services()
+            .rooms
+            .short
+            .get_or_create_shortroomid(room_id)
+            .unwrap();
+        let mutex_state = Arc::clone(
+            services()
+                .globals
+                .roomid_mutex_state
+                .write()
+                .await
+                .entry(room_id.to_owned())
+                .or_default(),
+        );
+        let state_lock = mutex_state.lock().await;
+
+        let event_id = unique_event_id();
+        let pdu = PduEvent {
+            event_id: event_id.clone(),
+            room_id: Some(room_id.to_owned()),
+            sender: sender.to_owned(),
+            origin_server_ts: uint!(1),
+            kind: TimelineEventType::RoomMessage,
+            content: serde_json::value::to_raw_value(&content).unwrap(),
+            state_key: None,
+            prev_events: Vec::new(),
+            depth: uint!(1),
+            auth_events: Vec::new(),
+            redacts: None,
+            unsigned: None,
+            hashes: EventHash {
+                sha256: "test-hash".to_owned(),
+            },
+            signatures: None,
+        };
+        let pdu_json = utils::to_canonical_object(&pdu).unwrap();
+        services()
+            .rooms
+            .timeline
+            .append_pdu(&pdu, pdu_json, vec![event_id.clone()], &state_lock)
+            .await
+            .unwrap();
+        event_id
+    }
+
+    #[tokio::test]
+    async fn main_timeline_send_preserves_thread_unread_and_legacy_unthreaded_clears_all() {
+        ensure_test_services().await;
+
+        let room = room_id!("!timeline-thread-read:example.org").to_owned();
+        let alice = user_id!("@timeline-thread-read-alice:example.org").to_owned();
+
+        let thread_root = append_message(
+            &room,
+            &alice,
+            json!({"msgtype": "m.text", "body": "thread root"}),
+        )
+        .await;
+        let _thread_reply = append_message(
+            &room,
+            &alice,
+            json!({
+                "msgtype": "m.text",
+                "body": "thread reply",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": thread_root},
+            }),
+        )
+        .await;
+
+        let receipt_svc = &services().rooms.edus.read_receipt;
+        // 旧客户端语义的 unthreaded 私密已读先放入哨兵值，验证主时间线发送不会覆写它。
+        receipt_svc
+            .private_read_set(&room, &alice, &ReceiptThread::Unthreaded, 7)
+            .unwrap();
+
+        let timeline_db = services().rooms.timeline.db;
+        timeline_db
+            .increment_notification_counts(
+                &room,
+                None,
+                vec![alice.clone()],
+                vec![alice.clone()],
+            )
+            .unwrap();
+        timeline_db
+            .increment_notification_counts(
+                &room,
+                Some(&thread_root),
+                vec![alice.clone()],
+                vec![alice.clone()],
+            )
+            .unwrap();
+
+        let user_svc = &services().rooms.user;
+        assert_eq!(user_svc.notification_count(&alice, &room).unwrap(), 2);
+        assert_eq!(user_svc.highlight_count(&alice, &room).unwrap(), 2);
+
+        // 用户在主时间线发消息：只清主时间线未读，保留线程未读，且写 Main 而非 Unthreaded。
+        let _main_message = append_message(
+            &room,
+            &alice,
+            json!({"msgtype": "m.text", "body": "main timeline"}),
+        )
+        .await;
+
+        assert_eq!(
+            user_svc.notification_count(&alice, &room).unwrap(),
+            1,
+            "主时间线发送不应清空线程未读"
+        );
+        assert_eq!(
+            user_svc.highlight_count(&alice, &room).unwrap(),
+            1,
+            "主时间线发送不应清空线程高亮"
+        );
+        let thread_counts = user_svc.thread_notification_counts(&alice, &room).unwrap();
+        assert_eq!(thread_counts.len(), 1);
+        assert_eq!(
+            thread_counts[&thread_root],
+            ThreadNotificationCounts {
+                notification_count: 1,
+                highlight_count: 1,
+            }
+        );
+        let main_read_after_main_send = receipt_svc
+            .private_read_get(&room, &alice, &ReceiptThread::Main)
+            .unwrap();
+        assert!(
+            main_read_after_main_send.is_some(),
+            "主时间线发送应写入 Main 私密已读"
+        );
+        assert_eq!(
+            receipt_svc
+                .private_read_get(&room, &alice, &ReceiptThread::Unthreaded)
+                .unwrap(),
+            Some(7),
+            "主时间线隐式已读不应写入旧 Unthreaded key"
+        );
+        assert!(
+            receipt_svc
+                .private_read_get(
+                    &room,
+                    &alice,
+                    &ReceiptThread::Thread(thread_root.clone())
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        // 在线程内发送：只清该线程未读，保留主时间线未读。
+        timeline_db
+            .increment_notification_counts(&room, None, vec![alice.clone()], vec![])
+            .unwrap();
+        timeline_db
+            .increment_notification_counts(
+                &room,
+                Some(&thread_root),
+                vec![alice.clone()],
+                vec![alice.clone()],
+            )
+            .unwrap();
+        let _thread_reply_2 = append_message(
+            &room,
+            &alice,
+            json!({
+                "msgtype": "m.text",
+                "body": "thread reply 2",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": thread_root},
+            }),
+        )
+        .await;
+        assert_eq!(user_svc.notification_count(&alice, &room).unwrap(), 1);
+        assert_eq!(user_svc.highlight_count(&alice, &room).unwrap(), 0);
+        assert!(
+            user_svc
+                .thread_notification_counts(&alice, &room)
+                .unwrap()
+                .is_empty(),
+            "线程内发送应只清目标线程未读"
+        );
+        assert_eq!(
+            receipt_svc
+                .private_read_get(&room, &alice, &ReceiptThread::Main)
+                .unwrap(),
+            main_read_after_main_send,
+            "线程内发送不应改动主时间线私密已读"
+        );
+
+        // 回归旧客户端 unthreaded 回执语义：清空整个房间及所有线程未读。
+        timeline_db
+            .increment_notification_counts(
+                &room,
+                None,
+                vec![alice.clone()],
+                vec![alice.clone()],
+            )
+            .unwrap();
+        timeline_db
+            .increment_notification_counts(
+                &room,
+                Some(&thread_root),
+                vec![alice.clone()],
+                vec![alice.clone()],
+            )
+            .unwrap();
+        assert!(user_svc.notification_count(&alice, &room).unwrap() >= 2);
+        user_svc
+            .reset_notification_counts_for_thread(&alice, &room, &ReceiptThread::Unthreaded)
+            .unwrap();
+        assert_eq!(user_svc.notification_count(&alice, &room).unwrap(), 0);
+        assert_eq!(user_svc.highlight_count(&alice, &room).unwrap(), 0);
+        assert!(
+            user_svc
+                .thread_notification_counts(&alice, &room)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

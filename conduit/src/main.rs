@@ -495,7 +495,8 @@ fn routes(config: &Config) -> Router {
             "/_matrix/client/v3/rooms/{room_id}/initialSync",
             get(initial_sync),
         )
-        // NeBoer AI 扩展：AI 翻译 / AI OCR（鉴权 guard 先于 body 解析，body 限制按路由单独设置）
+        // NeBoer AI 扩展：AI 翻译 / AI OCR / AI 线程摘要
+        // （鉴权 guard 先于 body 解析，body 限制按路由单独设置）
         .route(
             "/_matrix/client/unstable/im.neboer.ai/translate",
             post(client_server::ai_translate_route)
@@ -509,6 +510,12 @@ fn routes(config: &Config) -> Router {
                     config.ai.max_image_bytes,
                 )))
                 .route_layer(axum::middleware::from_fn(client_server::ai_ocr_guard)),
+        )
+        .route(
+            "/_matrix/client/unstable/im.neboer.ai/summarize",
+            post(client_server::ai_summarize_route)
+                .layer(DefaultBodyLimit::max(client_server::AI_SUMMARIZE_BODY_LIMIT))
+                .route_layer(axum::middleware::from_fn(client_server::ai_summarize_guard)),
         )
         // NeBoer Todo 集成 API：仅 Matrix 用户 token 可用，鉴权 guard 先于 body 解析，
         // assign 单独限制 body 大小

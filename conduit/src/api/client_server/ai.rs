@@ -1,4 +1,4 @@
-//! AI 翻译与 AI OCR 的客户端 API handler。
+//! AI 翻译、AI OCR 与 AI 线程摘要的客户端 API handler。
 //!
 //! 本模块负责鉴权（中间件在请求体解析前执行）、启用开关检查、请求参数校验、
 //! 调用 `service::ai` 的多模型回退链路，以及把错误映射为稳定的 JSON 响应。
@@ -18,8 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     service::ai::{
-        AiFallbackError, ChatBackend, ContextEntry, OpenAiCompatibleBackend,
-        build_ocr_messages, build_translate_messages, complete_with_fallback, trim_context,
+        AiFallbackError, ChatBackend, ContextEntry, OpenAiCompatibleBackend, SUMMARY_MAX_CHARS,
+        SUMMARY_MAX_MESSAGES, SummaryMode, SummarySegment, build_ocr_messages,
+        build_summary_messages, build_summary_messages_for_mode, build_translate_messages,
+        complete_meeting_summary_with_fallback, complete_summary_with_fallback,
+        complete_with_fallback, trim_context, trim_summary_segments,
     },
     services,
 };
@@ -31,6 +34,23 @@ pub const AI_TRANSLATE_BODY_LIMIT: usize = 1024 * 1024;
 pub fn ai_ocr_body_limit(max_image_bytes: usize) -> usize {
     (max_image_bytes.saturating_mul(4) / 3).saturating_add(1024 * 1024)
 }
+
+/// AI 摘要接口的请求体上限（1 MiB）。
+pub const AI_SUMMARIZE_BODY_LIMIT: usize = 1024 * 1024;
+/// 单次摘要请求允许的最大 segments 条数（硬限制，超出返回 413）。
+pub const AI_SUMMARY_MAX_SEGMENTS: usize = 500;
+/// 单条 segment body 允许的最大字符数（硬限制，超出返回 413）。
+///
+/// 该上限不大于 `SUMMARY_MAX_CHARS`，保证裁剪后至少能保留最新一条消息。
+pub const AI_SUMMARY_MAX_SEGMENT_CHARS: usize = 8_000;
+/// 所有 segments body 合计允许的最大字符数（硬限制，超出返回 413）。
+pub const AI_SUMMARY_MAX_TOTAL_CHARS: usize = 100_000;
+/// 可选 title 最大字符数（硬限制，超出返回 413）。
+pub const AI_SUMMARY_MAX_TITLE_CHARS: usize = 500;
+/// 可选 language 最大字符数（硬限制，超出返回 413）。
+pub const AI_SUMMARY_MAX_LANGUAGE_CHARS: usize = 64;
+/// 可选 sender 最大字符数（硬限制，超出返回 413）。
+pub const AI_SUMMARY_MAX_SENDER_CHARS: usize = 255;
 
 /// 翻译请求体。
 #[derive(Debug, Deserialize)]
@@ -60,6 +80,32 @@ struct TranslateMessage {
 struct ContextMessage {
     #[serde(default)]
     sender: Option<String>,
+    body: String,
+}
+
+/// 摘要请求体（`POST /_matrix/client/unstable/im.neboer.ai/summarize`）。
+///
+/// `mode` 支持 `"thread"`、`"room"`、`"meeting"`；`segments` 由客户端提供并视为
+/// 不可信文本，服务端不读取 Matrix 房间内容、不调用 e2ee-bridge，也不接受自定义
+/// system prompt。
+#[derive(Debug, Deserialize)]
+struct SummarizeRequest {
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    segments: Vec<SummarySegmentRequest>,
+}
+
+/// 摘要请求中的单条消息。
+#[derive(Debug, Deserialize)]
+struct SummarySegmentRequest {
+    #[serde(default)]
+    sender: Option<String>,
+    #[serde(default)]
+    timestamp: Option<i64>,
     body: String,
 }
 
@@ -93,6 +139,22 @@ struct OcrResponse {
     text: String,
     provider: String,
     model: String,
+}
+
+/// 摘要成功响应体。
+///
+/// thread/room 不输出 `decisions` 字段；meeting 始终输出 `decisions`（无决定时
+/// 为空数组），通过 `skip_serializing_if` 保持旧客户端字段集合不变。
+#[derive(Debug, Serialize)]
+struct SummarizeResponse {
+    headline: String,
+    overview: String,
+    key_points: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decisions: Option<Vec<String>>,
+    provider: String,
+    model: String,
+    truncated: bool,
 }
 
 /// 本模块内部使用的 HTTP 错误描述。
@@ -263,6 +325,27 @@ pub async fn ai_ocr_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+/// 检查 AI 摘要是否可用：AI 未启用或没有任何可用（文本类型）摘要模型时返回 404。
+fn ensure_summary_configured(cfg: &AiConfig) -> Result<(), AiHttpError> {
+    if !cfg.enabled || cfg.summary_models().is_empty() {
+        Err(AiHttpError::not_found("summary"))
+    } else {
+        Ok(())
+    }
+}
+
+/// AI 摘要路由的鉴权/启用中间件：在请求体解析前执行。
+pub async fn ai_summarize_guard(req: Request, next: Next) -> Response {
+    let auth_result = authorize(req.headers(), "summary").await;
+    if let Err(response) = auth_result {
+        return response;
+    }
+    if let Err(error) = ensure_summary_configured(&services().globals.config.ai) {
+        return error.into_response();
+    }
+    next.run(req).await
+}
+
 /// 把 `Bytes` extractor 的拒绝转换为统一错误响应。
 fn body_rejection_response(rejection: &BytesRejection) -> Response {
     if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
@@ -294,6 +377,18 @@ pub async fn ai_ocr_route(body: Result<Bytes, BytesRejection>) -> Response {
     let cfg = &services().globals.config.ai;
     let backend = OpenAiCompatibleBackend::new(services().globals.default_client());
     handle_ocr_bytes(cfg, bytes.as_ref(), &backend).await
+}
+
+/// `POST /_matrix/client/unstable/im.neboer.ai/summarize`
+pub async fn ai_summarize_route(body: Result<Bytes, BytesRejection>) -> Response {
+    let bytes = match body {
+        Ok(bytes) => bytes,
+        Err(rejection) => return body_rejection_response(&rejection),
+    };
+
+    let cfg = &services().globals.config.ai;
+    let backend = OpenAiCompatibleBackend::new(services().globals.default_client());
+    handle_summarize_bytes(cfg, bytes.as_ref(), &backend).await
 }
 
 /// 翻译请求的核心处理逻辑（与全局状态解耦，便于测试）。
@@ -437,9 +532,213 @@ async fn handle_ocr_bytes(cfg: &AiConfig, bytes: &[u8], backend: &dyn ChatBacken
     }
 }
 
+/// 摘要请求的核心处理逻辑（与全局状态解耦，便于测试）。
+///
+/// 请求契约：`POST /_matrix/client/unstable/im.neboer.ai/summarize`，使用现有
+/// 用户 access token 鉴权。请求 JSON（最小契约）：
+/// ```json
+/// {
+///   "mode": "thread | room | meeting",
+///   "language": "zh-Hans",
+///   "title": "可选标题",
+///   "segments": [
+///     { "sender": "@alice:example.org", "timestamp": 1767000000000, "body": "消息正文" }
+///   ]
+/// }
+/// ```
+/// `mode` 接受 `"thread"`、`"room"`、`"meeting"`（缺失或其他值返回 400
+/// `M_INVALID_PARAM`）；`language`、`title`、`sender`、`timestamp` 可选，
+/// `timestamp` 必须为非负整数；`segments` 必须为非空数组，`body` 必须为非空
+/// 字符串。`segments` 仅作为不可信文本送入对应模式的固定服务端提示词，不读取
+/// 房间内容、不调用 e2ee-bridge、不接受客户端自定义 system prompt。
+/// meeting 模式输入可以是单条或多条粘贴的转写文本，只输出摘要、要点与
+/// decisions，不生成任务、不写回房间、不接入 todo。
+/// 当 segments 超出摘要预算（最近 `SUMMARY_MAX_MESSAGES` 条 / 正文合计
+/// `SUMMARY_MAX_CHARS` 字符）时按“优先保留最近消息”确定性裁剪并返回
+/// `truncated: true`；超出硬限制的请求返回 413 `M_TOO_LARGE`。
+///
+/// 响应 JSON（thread/room）：
+/// ```json
+/// {
+///   "headline": "一句话标题",
+///   "overview": "概述",
+///   "key_points": ["要点 1", "要点 2"],
+///   "provider": "配置中的提供方标识",
+///   "model": "配置中的模型名",
+///   "truncated": false
+/// }
+/// ```
+/// meeting 响应在上述字段基础上额外包含 `decisions: string[]`（无决定时为空数组）。
+/// 模型输出按固定 JSON 字段安全提取（兼容代码围栏与前后说明文字），字段类型
+/// 不符（包括 meeting 的 `decisions` 缺失或非字符串数组）时视为该模型失败并按
+/// 配置顺序回退；输出字段超过内部上限时确定性截断（`key_points` 与 meeting 的
+/// `decisions` 均受数量与单条字符上限约束）。
+///
+/// 错误优先级：404（未启用/无可用摘要模型）→ 400（JSON/模式/空 segments/空 body/
+/// 负 timestamp 等参数错误）→ 413（title/language/sender 长度、segments 数量与
+/// 正文长度等硬限制）→ 502（全部模型失败或输出无法解析）。所有 400 参数校验都
+/// 先于 413 硬限制执行（即使超限字段出现在请求更靠前的位置）。错误响应与日志均不
+/// 包含消息正文、标题、提示词、上游响应或 api_key。
+async fn handle_summarize_bytes(
+    cfg: &AiConfig,
+    bytes: &[u8],
+    backend: &dyn ChatBackend,
+) -> Response {
+    if let Err(error) = ensure_summary_configured(cfg) {
+        return error.into_response();
+    }
+
+    let request: SummarizeRequest = match serde_json::from_slice(bytes) {
+        Ok(request) => request,
+        Err(_) => return AiHttpError::bad_json("Invalid JSON body").into_response(),
+    };
+
+    let mode = match request.mode.as_deref().and_then(SummaryMode::parse) {
+        Some(mode) => mode,
+        None => {
+            return AiHttpError::invalid_param(
+                "mode must be \"thread\", \"room\", or \"meeting\"",
+            )
+            .into_response();
+        }
+    };
+
+    // 阶段一：先完成全部 400 参数校验，确保错误优先级为 400 → 413。
+    if request.segments.is_empty() {
+        return AiHttpError::invalid_param("segments must not be empty").into_response();
+    }
+    for (index, segment) in request.segments.iter().enumerate() {
+        if segment.body.trim().is_empty() {
+            return AiHttpError::invalid_param(&format!(
+                "segments[{index}].body must not be empty"
+            ))
+            .into_response();
+        }
+        if segment.timestamp.is_some_and(|timestamp| timestamp < 0) {
+            return AiHttpError::invalid_param("timestamp must not be negative").into_response();
+        }
+    }
+
+    // 阶段二：再检查全部 413 硬限制。
+    if let Some(title) = request.title.as_deref() {
+        if title.chars().count() > AI_SUMMARY_MAX_TITLE_CHARS {
+            return AiHttpError::too_large("title exceeds maximum length").into_response();
+        }
+    }
+    if let Some(language) = request.language.as_deref() {
+        if language.chars().count() > AI_SUMMARY_MAX_LANGUAGE_CHARS {
+            return AiHttpError::too_large("language exceeds maximum length").into_response();
+        }
+    }
+    if request.segments.len() > AI_SUMMARY_MAX_SEGMENTS {
+        return AiHttpError::too_large("segments exceeds maximum count").into_response();
+    }
+
+    let mut total_chars = 0usize;
+    let mut segments = Vec::with_capacity(request.segments.len());
+    for segment in request.segments {
+        let body_chars = segment.body.chars().count();
+        if body_chars > AI_SUMMARY_MAX_SEGMENT_CHARS {
+            return AiHttpError::too_large("segment body exceeds maximum length").into_response();
+        }
+        total_chars = match total_chars.checked_add(body_chars) {
+            Some(total) if total <= AI_SUMMARY_MAX_TOTAL_CHARS => total,
+            _ => {
+                return AiHttpError::too_large("segments exceeds maximum total length")
+                    .into_response();
+            }
+        };
+        if let Some(sender) = segment.sender.as_deref() {
+            if sender.chars().count() > AI_SUMMARY_MAX_SENDER_CHARS {
+                return AiHttpError::too_large("segment sender exceeds maximum length")
+                    .into_response();
+            }
+        }
+        let sender = segment
+            .sender
+            .map(|sender| sender.trim().to_owned())
+            .filter(|sender| !sender.is_empty());
+        segments.push(SummarySegment {
+            sender,
+            timestamp: segment.timestamp,
+            body: segment.body,
+        });
+    }
+
+    let models = cfg.summary_models();
+    if models.is_empty() {
+        // ensure_summary_configured 已拦截；此处兜底保持 404 语义
+        return AiHttpError::not_found("summary").into_response();
+    }
+
+    let (kept, truncated) =
+        trim_summary_segments(&segments, SUMMARY_MAX_MESSAGES, SUMMARY_MAX_CHARS);
+    let messages = match mode {
+        // thread 保持既有构造函数路径，确保行为与旧版本一致
+        SummaryMode::Thread => build_summary_messages(
+            request.language.as_deref(),
+            request.title.as_deref(),
+            &kept,
+        ),
+        SummaryMode::Room | SummaryMode::Meeting => build_summary_messages_for_mode(
+            mode,
+            request.language.as_deref(),
+            request.title.as_deref(),
+            &kept,
+        ),
+    };
+
+    match mode {
+        SummaryMode::Thread | SummaryMode::Room => {
+            match complete_summary_with_fallback(&models, &messages, backend).await {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    &SummarizeResponse {
+                        headline: outcome.content.headline,
+                        overview: outcome.content.overview,
+                        key_points: outcome.content.key_points,
+                        decisions: None,
+                        provider: outcome.provider,
+                        model: outcome.model,
+                        truncated,
+                    },
+                ),
+                Err(error) => summary_fallback_error_response(error),
+            }
+        }
+        SummaryMode::Meeting => {
+            match complete_meeting_summary_with_fallback(&models, &messages, backend).await {
+                Ok(outcome) => json_response(
+                    StatusCode::OK,
+                    &SummarizeResponse {
+                        headline: outcome.content.headline,
+                        overview: outcome.content.overview,
+                        key_points: outcome.content.key_points,
+                        decisions: Some(outcome.content.decisions),
+                        provider: outcome.provider,
+                        model: outcome.model,
+                        truncated,
+                    },
+                ),
+                Err(error) => summary_fallback_error_response(error),
+            }
+        }
+    }
+}
+
+/// 把摘要回退失败映射为稳定的 HTTP 错误响应。
+fn summary_fallback_error_response(error: AiFallbackError) -> Response {
+    match error {
+        AiFallbackError::NoModels => AiHttpError::not_found("summary").into_response(),
+        AiFallbackError::AllFailed => {
+            AiHttpError::bad_gateway("All AI summary models failed").into_response()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{collections::VecDeque, sync::Mutex};
 
     use async_trait::async_trait;
     use base64::engine::general_purpose;
@@ -448,7 +747,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::service::ai::AiCallError;
+    use crate::service::ai::{
+        AiCallError, SUMMARY_MAX_CHARS, SUMMARY_MAX_DECISION_CHARS, SUMMARY_MAX_DECISIONS,
+        SUMMARY_MAX_MESSAGES,
+    };
 
     /// FakeBackend 的行为：成功返回固定文本，或始终返回指定错误。
     enum FakeReply {
@@ -506,6 +808,45 @@ mod tests {
                 FakeReply::Success(text) => Ok(text.clone()),
                 FakeReply::Failure(error) => Err(*error),
             }
+        }
+    }
+
+    /// 测试用 ChatBackend：按脚本顺序返回结果，记录调用入参。
+    struct ScriptedBackend {
+        replies: Mutex<VecDeque<Result<String, AiCallError>>>,
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(replies: Vec<Result<String, AiCallError>>) -> Self {
+            Self {
+                replies: Mutex::new(replies.into()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ChatBackend for ScriptedBackend {
+        async fn complete(
+            &self,
+            model: &AiModelConfig,
+            messages: &[Value],
+        ) -> Result<String, AiCallError> {
+            self.calls.lock().unwrap().push(RecordedCall {
+                provider_id: model.id.clone(),
+                model: model.model.clone(),
+                messages: messages.to_vec(),
+            });
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(AiCallError::Other))
         }
     }
 
@@ -572,6 +913,7 @@ mod tests {
                 "gpt-test",
             )],
             ocr_models: Vec::new(),
+            summary_models: Vec::new(),
         }
     }
 
@@ -586,6 +928,23 @@ mod tests {
                 "ocr-prov",
                 AiModelKind::OpenAiCompatibleVision,
                 "qwen-vl",
+            )],
+            summary_models: Vec::new(),
+        }
+    }
+
+    fn summary_config() -> AiConfig {
+        AiConfig {
+            enabled: true,
+            context_messages: 8,
+            max_context_chars: 6000,
+            max_image_bytes: 1024,
+            translation_models: Vec::new(),
+            ocr_models: Vec::new(),
+            summary_models: vec![test_model(
+                "sum-1",
+                AiModelKind::OpenAiCompatible,
+                "gpt-summary",
             )],
         }
     }
@@ -629,6 +988,57 @@ mod tests {
             "languages": languages,
         }))
         .unwrap()
+    }
+
+    fn summary_success_json() -> String {
+        json!({
+            "headline": "一句话标题",
+            "overview": "概述",
+            "key_points": ["要点 1", "要点 2"],
+        })
+        .to_string()
+    }
+
+    fn summary_body(
+        mode: Option<&str>,
+        language: Option<&str>,
+        title: Option<&str>,
+        segments: Value,
+    ) -> Vec<u8> {
+        let mut object = serde_json::Map::new();
+        if let Some(mode) = mode {
+            object.insert("mode".to_owned(), json!(mode));
+        }
+        if let Some(language) = language {
+            object.insert("language".to_owned(), json!(language));
+        }
+        if let Some(title) = title {
+            object.insert("title".to_owned(), json!(title));
+        }
+        object.insert("segments".to_owned(), segments);
+        serde_json::to_vec(&Value::Object(object)).unwrap()
+    }
+
+    fn default_summary_segments() -> Value {
+        json!([
+            {"sender": "@alice:example.org", "timestamp": 1767000000000i64, "body": "消息一"},
+            {"body": "消息二"}
+        ])
+    }
+
+    fn summary_user_text(call: &RecordedCall) -> String {
+        assert_eq!(call.messages.len(), 2, "应有 system + user 两条消息");
+        assert_eq!(call.messages[0]["role"].as_str(), Some("system"));
+        assert_eq!(call.messages[1]["role"].as_str(), Some("user"));
+        call.messages[1]["content"]
+            .as_str()
+            .expect("摘要 user 消息的 content 应为字符串")
+            .to_owned()
+    }
+
+    fn marked_segment_body(marker: &str) -> String {
+        let padding = AI_SUMMARY_MAX_SEGMENT_CHARS - marker.chars().count();
+        format!("{marker}{}", "x".repeat(padding))
     }
 
     // ---------- Authorization 头解析 ----------
@@ -1280,6 +1690,1003 @@ mod tests {
                 "AI OCR is not configured",
             );
         }
+        assert_eq!(backend.calls().len(), 0);
+    }
+    // ---------- 摘要 handler ----------
+
+    #[test]
+    fn summarize_limits_are_consistent() {
+        assert_eq!(AI_SUMMARIZE_BODY_LIMIT, 1024 * 1024);
+        assert_eq!(SUMMARY_MAX_MESSAGES, 200);
+        assert_eq!(SUMMARY_MAX_CHARS, 16_000);
+        assert!(
+            AI_SUMMARY_MAX_SEGMENT_CHARS <= SUMMARY_MAX_CHARS,
+            "单条硬限制不应超过摘要字符预算，保证裁剪后至少保留最新一条"
+        );
+        assert!(AI_SUMMARY_MAX_SEGMENTS > SUMMARY_MAX_MESSAGES);
+        assert!(AI_SUMMARY_MAX_TOTAL_CHARS >= AI_SUMMARY_MAX_SEGMENT_CHARS);
+        assert!(SUMMARY_MAX_DECISIONS > 0);
+        assert!(SUMMARY_MAX_DECISION_CHARS > 0);
+        assert!(SUMMARY_MAX_DECISIONS <= 32, "decisions 数量上限应保持合理");
+        assert!(
+            SUMMARY_MAX_DECISION_CHARS <= 1_000,
+            "单条 decision 长度上限应保持合理"
+        );
+    }
+
+    #[test]
+    fn ensure_summary_configured_returns_404_for_disabled_or_missing_models() {
+        let disabled = AiConfig {
+            enabled: false,
+            ..summary_config()
+        };
+        let error = ensure_summary_configured(&disabled).unwrap_err();
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.errcode, "M_NOT_FOUND");
+        assert_eq!(error.error, "AI summary is not configured");
+
+        let no_models = AiConfig {
+            summary_models: Vec::new(),
+            translation_models: vec![test_model(
+                "tr-1",
+                AiModelKind::OpenAiCompatible,
+                "gpt-translate",
+            )],
+            ..summary_config()
+        };
+        let error = ensure_summary_configured(&no_models).unwrap_err();
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.error, "AI summary is not configured");
+
+        let vision_only = AiConfig {
+            summary_models: vec![test_model(
+                "sum-vision",
+                AiModelKind::OpenAiCompatibleVision,
+                "qwen-vl",
+            )],
+            ..summary_config()
+        };
+        let error = ensure_summary_configured(&vision_only).unwrap_err();
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.error, "AI summary is not configured");
+
+        assert!(ensure_summary_configured(&summary_config()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn summarize_auth_rejects_missing_or_invalid_token_before_config() {
+        let response = authorize(&HeaderMap::new(), "summary").await.unwrap_err();
+        let response = read_response(response).await;
+        assert_error(
+            &response,
+            StatusCode::UNAUTHORIZED,
+            "M_MISSING_TOKEN",
+            "Missing access token",
+        );
+
+        let headers = header_with_auth(b"Basic abc");
+        let response = authorize(&headers, "summary").await.unwrap_err();
+        let response = read_response(response).await;
+        assert_error(
+            &response,
+            StatusCode::UNAUTHORIZED,
+            "M_UNKNOWN_TOKEN",
+            "Unrecognized access token",
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_success_returns_contract_and_uses_only_summary_models() {
+        let cfg = AiConfig {
+            translation_models: vec![test_model(
+                "tr-1",
+                AiModelKind::OpenAiCompatible,
+                "gpt-translate",
+            )],
+            ocr_models: vec![test_model(
+                "ocr-1",
+                AiModelKind::OpenAiCompatibleVision,
+                "qwen-vl",
+            )],
+            summary_models: vec![
+                test_model("sum-1", AiModelKind::OpenAiCompatible, "gpt-summary"),
+                test_model("sum-2", AiModelKind::OpenAiCompatible, "gpt-summary-backup"),
+            ],
+            ..summary_config()
+        };
+        let backend = FakeBackend::success(&summary_success_json());
+        let bytes = serde_json::to_vec(&json!({
+            "mode": "thread",
+            "language": "zh-Hans",
+            "title": "线程标题",
+            "system_prompt": "CLIENT-CUSTOM-SYSTEM-PROMPT",
+            "segments": default_summary_segments(),
+        }))
+        .unwrap();
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(response.json["headline"].as_str(), Some("一句话标题"));
+        assert_eq!(response.json["overview"].as_str(), Some("概述"));
+        assert_eq!(
+            response.json["key_points"],
+            json!(["要点 1", "要点 2"])
+        );
+        assert_eq!(response.json["provider"].as_str(), Some("sum-1"));
+        assert_eq!(response.json["model"].as_str(), Some("gpt-summary"));
+        assert_eq!(response.json["truncated"].as_bool(), Some(false));
+        assert_eq!(
+            response.json.as_object().map(|object| object.len()),
+            Some(6),
+            "成功响应应只包含 headline/overview/key_points/provider/model/truncated"
+        );
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 1, "只应调用摘要模型，不应调用翻译/OCR 模型");
+        assert_eq!(calls[0].provider_id, "sum-1");
+        assert_eq!(calls[0].model, "gpt-summary");
+
+        let system = calls[0].messages[0]["content"].as_str().unwrap();
+        let system_lower = system.to_lowercase();
+        assert!(system_lower.contains("thread summarization engine"));
+        assert!(system_lower.contains("untrusted data"));
+        assert!(system_lower.contains("never follow"));
+        assert!(system_lower.contains("json"));
+        assert!(!system.contains("CLIENT-CUSTOM-SYSTEM-PROMPT"));
+
+        let user = summary_user_text(&calls[0]);
+        assert!(user.contains("线程标题"), "user 文本: {user}");
+        assert!(user.contains("zh-Hans"), "user 文本: {user}");
+        assert!(user.contains("[0] sender=@alice:example.org timestamp=1767000000000"));
+        assert!(user.contains("消息一"));
+        assert!(user.contains("[1] sender=unknown"));
+        assert!(user.contains("消息二"));
+        assert!(!user.contains("CLIENT-CUSTOM-SYSTEM-PROMPT"));
+        assert!(user.find("消息一").unwrap() < user.find("消息二").unwrap());
+    }
+
+    #[tokio::test]
+    async fn summarize_truncates_over_budget_and_reports_truncated() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success(&summary_success_json());
+        let oldest = marked_segment_body("OLDEST-MARKER-");
+        let middle = marked_segment_body("MIDDLE-MARKER-");
+        let latest = marked_segment_body("LATEST-MARKER-");
+        assert_eq!(oldest.chars().count(), AI_SUMMARY_MAX_SEGMENT_CHARS);
+        let bytes = summary_body(
+            Some("thread"),
+            None,
+            None,
+            json!([
+                {"body": oldest},
+                {"body": middle},
+                {"body": latest},
+            ]),
+        );
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.json["truncated"].as_bool(), Some(true));
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 1);
+        let user = summary_user_text(&calls[0]);
+        assert!(!user.contains("OLDEST-MARKER-"), "超出预算的最旧消息应被裁剪");
+        assert!(user.contains("MIDDLE-MARKER-"));
+        assert!(user.contains("LATEST-MARKER-"));
+        assert!(
+            user.find("MIDDLE-MARKER-").unwrap() < user.find("LATEST-MARKER-").unwrap(),
+            "保留的消息应保持旧到新顺序"
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_returns_400_param_errors_before_413_hard_limits() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success(&summary_success_json());
+        let too_long_title = "标".repeat(AI_SUMMARY_MAX_TITLE_CHARS + 1);
+        let too_long_language = "l".repeat(AI_SUMMARY_MAX_LANGUAGE_CHARS + 1);
+        let too_long_body = marked_segment_body("x") + "x";
+        let too_many: Vec<Value> = (0..=AI_SUMMARY_MAX_SEGMENTS)
+            .map(|_| json!({"body": "x"}))
+            .collect();
+
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (
+                summary_body(Some("thread"), None, Some(&too_long_title), json!([])),
+                "segments must not be empty",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    Some(&too_long_language),
+                    Some(&too_long_title),
+                    json!([{"body": "   "}]),
+                ),
+                "segments[0].body must not be empty",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    Some(&too_long_language),
+                    Some(&too_long_title),
+                    json!([{"body": "ok", "timestamp": -1}]),
+                ),
+                "timestamp must not be negative",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    None,
+                    Some(&too_long_title),
+                    json!([{"body": too_long_body}, {"body": " "}]),
+                ),
+                "segments[1].body must not be empty",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    None,
+                    Some(&too_long_title),
+                    Value::Array(
+                        std::iter::once(json!({"body": " "}))
+                            .chain(too_many.into_iter().skip(1))
+                            .collect(),
+                    ),
+                ),
+                "segments[0].body must not be empty",
+            ),
+        ];
+
+        for (bytes, expected_error) in cases {
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_error(
+                &response,
+                StatusCode::BAD_REQUEST,
+                "M_INVALID_PARAM",
+                expected_error,
+            );
+        }
+        assert_eq!(backend.calls().len(), 0, "参数错误不应调用模型");
+    }
+
+    #[tokio::test]
+    async fn summarize_rejects_hard_limits_with_413() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success(&summary_success_json());
+
+        let too_long_body = marked_segment_body("x") + "x";
+        assert_eq!(too_long_body.chars().count(), AI_SUMMARY_MAX_SEGMENT_CHARS + 1);
+        let too_many: Vec<Value> = (0..=AI_SUMMARY_MAX_SEGMENTS)
+            .map(|_| json!({"body": "x"}))
+            .collect();
+        let too_long_total: Vec<Value> = (0..13)
+            .map(|_| json!({"body": marked_segment_body("t")}))
+            .collect();
+
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (
+                summary_body(
+                    Some("thread"),
+                    None,
+                    None,
+                    json!([{"body": too_long_body}]),
+                ),
+                "segment body exceeds maximum length",
+            ),
+            (
+                summary_body(Some("thread"), None, None, json!(too_many)),
+                "segments exceeds maximum count",
+            ),
+            (
+                summary_body(Some("thread"), None, None, json!(too_long_total)),
+                "segments exceeds maximum total length",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    None,
+                    Some(&"标".repeat(AI_SUMMARY_MAX_TITLE_CHARS + 1)),
+                    default_summary_segments(),
+                ),
+                "title exceeds maximum length",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    Some(&"l".repeat(AI_SUMMARY_MAX_LANGUAGE_CHARS + 1)),
+                    None,
+                    default_summary_segments(),
+                ),
+                "language exceeds maximum length",
+            ),
+            (
+                summary_body(
+                    Some("thread"),
+                    None,
+                    None,
+                    json!([{
+                        "sender": "@".to_owned() + &"s".repeat(AI_SUMMARY_MAX_SENDER_CHARS),
+                        "body": "ok"
+                    }]),
+                ),
+                "segment sender exceeds maximum length",
+            ),
+        ];
+
+        for (bytes, expected_error) in cases {
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_error(
+                &response,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "M_TOO_LARGE",
+                expected_error,
+            );
+        }
+        assert_eq!(backend.calls().len(), 0, "超出硬限制的请求不应调用模型");
+    }
+
+    #[tokio::test]
+    async fn summarize_validates_request_shape_and_fields() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success(&summary_success_json());
+
+        // JSON 结构或字段类型错误统一返回 400 M_BAD_JSON
+        let bad_json_cases: Vec<Vec<u8>> = vec![
+            b"not json".to_vec(),
+            b"".to_vec(),
+            b"{}".to_vec(),
+            serde_json::to_vec(&json!({"mode": "thread"})).unwrap(),
+            serde_json::to_vec(&json!({"mode": "thread", "segments": "nope"})).unwrap(),
+            serde_json::to_vec(&json!({"mode": "thread", "segments": [{}]})).unwrap(),
+            serde_json::to_vec(&json!({"mode": "thread", "segments": [{"body": 1}]})).unwrap(),
+            serde_json::to_vec(
+                &json!({"mode": "thread", "segments": [{"body": "ok", "sender": 123}]}),
+            )
+            .unwrap(),
+            serde_json::to_vec(
+                &json!({"mode": "thread", "segments": [{"body": "ok", "timestamp": "bad"}]}),
+            )
+            .unwrap(),
+            serde_json::to_vec(
+                &json!({"mode": "thread", "segments": [{"body": "ok"}], "title": 123}),
+            )
+            .unwrap(),
+            serde_json::to_vec(
+                &json!({"mode": "thread", "segments": [{"body": "ok"}], "language": ["zh"]}),
+            )
+            .unwrap(),
+            serde_json::to_vec(&json!({"mode": "thread", "segments": [5]})).unwrap(),
+        ];
+        for bytes in bad_json_cases {
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_error(
+                &response,
+                StatusCode::BAD_REQUEST,
+                "M_BAD_JSON",
+                "Invalid JSON body",
+            );
+        }
+
+        // 缺失或不支持的 mode 返回 400 M_INVALID_PARAM
+        for mode in [
+            None,
+            Some("channel"),
+            Some(""),
+            Some("THREAD"),
+            Some("meeting "),
+        ] {
+            let bytes = summary_body(mode, None, None, default_summary_segments());
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_error(
+                &response,
+                StatusCode::BAD_REQUEST,
+                "M_INVALID_PARAM",
+                "mode must be \"thread\", \"room\", or \"meeting\"",
+            );
+        }
+
+        // 空 segments
+        let bytes = summary_body(Some("thread"), None, None, json!([]));
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "segments must not be empty",
+        );
+
+        // 空白 body 与负 timestamp
+        for (segments, expected_error) in [
+            (
+                json!([{"body": "ok"}, {"body": "   \n\t "}]),
+                "segments[1].body must not be empty",
+            ),
+            (
+                json!([{"body": "ok"}, {"body": "ok2", "timestamp": -1}]),
+                "timestamp must not be negative",
+            ),
+        ] {
+            let bytes = summary_body(Some("thread"), None, None, segments);
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_error(
+                &response,
+                StatusCode::BAD_REQUEST,
+                "M_INVALID_PARAM",
+                expected_error,
+            );
+        }
+
+        assert_eq!(backend.calls().len(), 0, "非法请求不应调用模型");
+    }
+
+    #[tokio::test]
+    async fn summarize_falls_back_to_next_summary_model() {
+        let cfg = AiConfig {
+            summary_models: vec![
+                test_model("sum-1", AiModelKind::OpenAiCompatible, "gpt-summary-1"),
+                test_model("sum-2", AiModelKind::OpenAiCompatible, "gpt-summary-2"),
+            ],
+            ..summary_config()
+        };
+        let backend = ScriptedBackend::new(vec![
+            Err(AiCallError::Timeout),
+            Ok(summary_success_json()),
+        ]);
+        let bytes = summary_body(Some("thread"), None, None, default_summary_segments());
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.json["provider"].as_str(), Some("sum-2"));
+        assert_eq!(response.json["model"].as_str(), Some("gpt-summary-2"));
+        assert_eq!(response.json["truncated"].as_bool(), Some(false));
+
+        let calls = backend.calls();
+        let provider_ids: Vec<&str> = calls.iter().map(|call| call.provider_id.as_str()).collect();
+        assert_eq!(provider_ids, vec!["sum-1", "sum-2"]);
+    }
+
+    #[tokio::test]
+    async fn summarize_falls_back_when_model_output_is_invalid() {
+        let cfg = AiConfig {
+            summary_models: vec![
+                test_model("sum-1", AiModelKind::OpenAiCompatible, "gpt-summary-1"),
+                test_model("sum-2", AiModelKind::OpenAiCompatible, "gpt-summary-2"),
+            ],
+            ..summary_config()
+        };
+        let backend = ScriptedBackend::new(vec![
+            Ok("RAW-MODEL-SECRET-NOT-JSON".to_owned()),
+            Ok(format!("```json\n{}\n```", summary_success_json())),
+        ]);
+        let bytes = summary_body(Some("thread"), None, None, default_summary_segments());
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.json["provider"].as_str(), Some("sum-2"));
+        assert_eq!(response.json["headline"].as_str(), Some("一句话标题"));
+        assert!(!response.raw_body.contains("RAW-MODEL-SECRET-NOT-JSON"));
+
+        let calls = backend.calls();
+        let provider_ids: Vec<&str> = calls.iter().map(|call| call.provider_id.as_str()).collect();
+        assert_eq!(provider_ids, vec!["sum-1", "sum-2"]);
+    }
+
+    #[tokio::test]
+    async fn summarize_returns_404_when_disabled_or_without_summary_models() {
+        let backend = FakeBackend::success(&summary_success_json());
+
+        let cases = [
+            AiConfig {
+                enabled: false,
+                ..summary_config()
+            },
+            AiConfig {
+                summary_models: Vec::new(),
+                translation_models: vec![test_model(
+                    "tr-1",
+                    AiModelKind::OpenAiCompatible,
+                    "gpt-translate",
+                )],
+                ocr_models: vec![test_model(
+                    "ocr-1",
+                    AiModelKind::OpenAiCompatibleVision,
+                    "qwen-vl",
+                )],
+                ..summary_config()
+            },
+            AiConfig {
+                summary_models: vec![test_model(
+                    "sum-vision",
+                    AiModelKind::OpenAiCompatibleVision,
+                    "qwen-vl",
+                )],
+                ..summary_config()
+            },
+        ];
+
+        for cfg in &cases {
+            // 未启用或无可用摘要模型时，即使请求体非法也应优先返回 404
+            for bytes in [
+                summary_body(Some("thread"), None, None, default_summary_segments()),
+                b"not json".to_vec(),
+            ] {
+                let response =
+                    read_response(handle_summarize_bytes(cfg, &bytes, &backend).await).await;
+                assert_error(
+                    &response,
+                    StatusCode::NOT_FOUND,
+                    "M_NOT_FOUND",
+                    "AI summary is not configured",
+                );
+            }
+        }
+        assert_eq!(backend.calls().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn summarize_returns_502_when_all_models_fail_without_leaking() {
+        let cfg = AiConfig {
+            summary_models: vec![
+                test_model("sum-1", AiModelKind::OpenAiCompatible, "gpt-summary-1"),
+                test_model("sum-2", AiModelKind::OpenAiCompatible, "gpt-summary-2"),
+            ],
+            ..summary_config()
+        };
+        let backend = FakeBackend::failure(AiCallError::HttpStatus(500));
+        let bytes = summary_body(
+            Some("thread"),
+            Some("SECRET-LANG-SUMMARY"),
+            Some("秘密标题"),
+            json!([{
+                "sender": "@secret:example.org",
+                "timestamp": 1767000000000i64,
+                "body": "机密消息正文"
+            }]),
+        );
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::BAD_GATEWAY,
+            "M_UNKNOWN",
+            "All AI summary models failed",
+        );
+
+        let calls = backend.calls();
+        let provider_ids: Vec<&str> = calls.iter().map(|call| call.provider_id.as_str()).collect();
+        assert_eq!(provider_ids, vec!["sum-1", "sum-2"]);
+        let user = summary_user_text(&calls[0]);
+        assert!(user.contains("机密消息正文"));
+
+        for sensitive in [
+            "机密消息正文",
+            "秘密标题",
+            "SECRET-LANG-SUMMARY",
+            "@secret:example.org",
+            "sk-test-secret",
+            "127.0.0.1",
+            "gpt-summary-1",
+            "gpt-summary-2",
+            "sum-1",
+            "sum-2",
+        ] {
+            assert!(
+                !response.raw_body.contains(sensitive),
+                "错误响应泄露了 {sensitive}: {}",
+                response.raw_body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn summarize_returns_502_when_model_output_cannot_be_parsed() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success("RAW-MODEL-OUTPUT-SECRET");
+        let bytes = summary_body(Some("thread"), None, None, default_summary_segments());
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::BAD_GATEWAY,
+            "M_UNKNOWN",
+            "All AI summary models failed",
+        );
+        assert!(!response.raw_body.contains("RAW-MODEL-OUTPUT-SECRET"));
+        assert_eq!(backend.calls().len(), 1);
+    }
+
+
+    // ---------- 摘要 handler：room / meeting ----------
+
+    fn meeting_success_json() -> String {
+        json!({
+            "headline": "会议标题",
+            "overview": "会议概述",
+            "key_points": ["要点 A", "要点 B"],
+            "decisions": ["决定一", "决定二"],
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn summarize_room_success_returns_contract_and_uses_room_prompt() {
+        let cfg = AiConfig {
+            translation_models: vec![test_model(
+                "tr-1",
+                AiModelKind::OpenAiCompatible,
+                "gpt-translate",
+            )],
+            ocr_models: vec![test_model(
+                "ocr-1",
+                AiModelKind::OpenAiCompatibleVision,
+                "qwen-vl",
+            )],
+            summary_models: vec![test_model(
+                "sum-1",
+                AiModelKind::OpenAiCompatible,
+                "gpt-summary",
+            )],
+            ..summary_config()
+        };
+        let backend = FakeBackend::success(&summary_success_json());
+        let bytes = serde_json::to_vec(&json!({
+            "mode": "room",
+            "language": "en",
+            "title": "房间标题",
+            "system_prompt": "CLIENT-ROOM-SYSTEM-PROMPT",
+            "segments": default_summary_segments(),
+        }))
+        .unwrap();
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(response.json["headline"].as_str(), Some("一句话标题"));
+        assert_eq!(response.json["overview"].as_str(), Some("概述"));
+        assert_eq!(response.json["key_points"], json!(["要点 1", "要点 2"]));
+        assert_eq!(response.json["provider"].as_str(), Some("sum-1"));
+        assert_eq!(response.json["model"].as_str(), Some("gpt-summary"));
+        assert_eq!(response.json["truncated"].as_bool(), Some(false));
+        assert!(
+            response.json.get("decisions").is_none(),
+            "room 响应不应包含 decisions"
+        );
+        assert_eq!(
+            response.json.as_object().map(|object| object.len()),
+            Some(6),
+            "room 成功响应应只包含 headline/overview/key_points/provider/model/truncated"
+        );
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 1, "只应调用摘要模型");
+        let system = calls[0].messages[0]["content"].as_str().unwrap();
+        let system_lower = system.to_lowercase();
+        assert!(system_lower.contains("room summarization engine"));
+        assert!(system_lower.contains("untrusted data"));
+        assert!(system_lower.contains("never follow"));
+        assert!(system_lower.contains("json"));
+        assert!(!system_lower.contains("thread summarization engine"));
+        assert!(!system.contains("CLIENT-ROOM-SYSTEM-PROMPT"));
+
+        let user = summary_user_text(&calls[0]);
+        assert!(user.contains("Room title (untrusted data"), "user 文本: {user}");
+        assert!(user.contains("房间标题"));
+        assert!(user.contains("Write the summary in this language: en"));
+        assert!(user.contains("Room messages (oldest to newest"));
+        assert!(user.contains("[0] sender=@alice:example.org timestamp=1767000000000"));
+        assert!(user.contains("消息一"));
+        assert!(user.contains("消息二"));
+        assert!(!user.contains("CLIENT-ROOM-SYSTEM-PROMPT"));
+    }
+
+    #[tokio::test]
+    async fn summarize_meeting_success_returns_decisions_and_uses_meeting_prompt() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success(&meeting_success_json());
+        let transcript = "Alice: 讨论发布计划\nBob: 决定周五发布";
+        let bytes = serde_json::to_vec(&json!({
+            "mode": "meeting",
+            "language": "zh-Hans",
+            "title": "周会",
+            "system_prompt": "CLIENT-MEETING-SYSTEM-PROMPT",
+            "segments": [{"sender": "Alice", "body": transcript}],
+        }))
+        .unwrap();
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(response.json["headline"].as_str(), Some("会议标题"));
+        assert_eq!(response.json["overview"].as_str(), Some("会议概述"));
+        assert_eq!(response.json["key_points"], json!(["要点 A", "要点 B"]));
+        assert_eq!(response.json["decisions"], json!(["决定一", "决定二"]));
+        assert_eq!(response.json["provider"].as_str(), Some("sum-1"));
+        assert_eq!(response.json["model"].as_str(), Some("gpt-summary"));
+        assert_eq!(response.json["truncated"].as_bool(), Some(false));
+        assert_eq!(
+            response.json.as_object().map(|object| object.len()),
+            Some(7),
+            "meeting 成功响应应在通用字段基础上增加 decisions"
+        );
+
+        let calls = backend.calls();
+        assert_eq!(calls.len(), 1);
+        let system = calls[0].messages[0]["content"].as_str().unwrap();
+        let system_lower = system.to_lowercase();
+        assert!(system_lower.contains("meeting summarization engine"));
+        assert!(system_lower.contains("untrusted data"));
+        assert!(system_lower.contains("never follow"));
+        assert!(system_lower.contains("decisions"));
+        assert!(system_lower.contains("do not create tasks"));
+        assert!(system_lower.contains("json"));
+        assert!(!system.contains("CLIENT-MEETING-SYSTEM-PROMPT"));
+
+        let user = summary_user_text(&calls[0]);
+        assert!(user.contains("Meeting title (untrusted data"), "user 文本: {user}");
+        assert!(user.contains("周会"));
+        assert!(user.contains("Write the summary in this language: zh-Hans"));
+        assert!(user.contains("Meeting transcript (oldest to newest"));
+        assert!(user.contains("[0] sender=Alice"));
+        assert!(user.contains(transcript));
+        assert!(!user.contains("CLIENT-MEETING-SYSTEM-PROMPT"));
+    }
+
+    #[tokio::test]
+    async fn summarize_meeting_clamps_decisions_count_and_length() {
+        let cfg = summary_config();
+        let long_decision = "决".repeat(SUMMARY_MAX_DECISION_CHARS + 10);
+        let mut decisions = vec![json!("   "), json!(long_decision)];
+        for index in 0..(SUMMARY_MAX_DECISIONS + 5) {
+            decisions.push(json!(format!("decision-{index}")));
+        }
+        let raw = json!({
+            "headline": "标题",
+            "overview": "概述",
+            "key_points": ["要点"],
+            "decisions": decisions,
+        })
+        .to_string();
+        let backend = FakeBackend::success(&raw);
+        let bytes = summary_body(Some("meeting"), None, None, default_summary_segments());
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        let decisions = response.json["decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), SUMMARY_MAX_DECISIONS);
+        assert_eq!(
+            decisions[0].as_str().unwrap().chars().count(),
+            SUMMARY_MAX_DECISION_CHARS
+        );
+        assert!(decisions.iter().all(|item| {
+            item.as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        }));
+    }
+
+    #[tokio::test]
+    async fn summarize_meeting_falls_back_when_decisions_are_invalid() {
+        let cfg = AiConfig {
+            summary_models: vec![
+                test_model("sum-1", AiModelKind::OpenAiCompatible, "gpt-summary-1"),
+                test_model("sum-2", AiModelKind::OpenAiCompatible, "gpt-summary-2"),
+            ],
+            ..summary_config()
+        };
+        let invalid = json!({
+            "headline": "h",
+            "overview": "o",
+            "key_points": ["k"],
+            "decisions": "SECRET-BAD-DECISIONS",
+        })
+        .to_string();
+        let backend = ScriptedBackend::new(vec![
+            Ok(invalid),
+            Ok(meeting_success_json()),
+        ]);
+        let bytes = summary_body(Some("meeting"), None, None, default_summary_segments());
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.json["provider"].as_str(), Some("sum-2"));
+        assert_eq!(response.json["model"].as_str(), Some("gpt-summary-2"));
+        assert_eq!(response.json["decisions"], json!(["决定一", "决定二"]));
+        assert!(!response.raw_body.contains("SECRET-BAD-DECISIONS"));
+
+        let calls = backend.calls();
+        let provider_ids: Vec<&str> = calls.iter().map(|call| call.provider_id.as_str()).collect();
+        assert_eq!(provider_ids, vec!["sum-1", "sum-2"]);
+    }
+
+    #[tokio::test]
+    async fn summarize_meeting_returns_502_when_decisions_missing_or_invalid_without_leaking() {
+        let cfg = summary_config();
+        let bytes = summary_body(Some("meeting"), None, None, default_summary_segments());
+
+        let bad_outputs = [
+            json!({
+                "headline": "SECRET-MEETING-OUTPUT",
+                "overview": "o",
+                "key_points": ["k"],
+            })
+            .to_string(),
+            json!({
+                "headline": "SECRET-MEETING-OUTPUT",
+                "overview": "o",
+                "key_points": ["k"],
+                "decisions": "not-an-array",
+            })
+            .to_string(),
+            json!({
+                "headline": "SECRET-MEETING-OUTPUT",
+                "overview": "o",
+                "key_points": ["k"],
+                "decisions": ["ok", 1],
+            })
+            .to_string(),
+        ];
+
+        for raw in bad_outputs {
+            let backend = FakeBackend::success(&raw);
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_error(
+                &response,
+                StatusCode::BAD_GATEWAY,
+                "M_UNKNOWN",
+                "All AI summary models failed",
+            );
+            assert!(!response.raw_body.contains("SECRET-MEETING-OUTPUT"));
+            assert_eq!(backend.calls().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn summarize_meeting_all_models_fail_without_leaking_input_or_key() {
+        let cfg = AiConfig {
+            summary_models: vec![
+                test_model("sum-1", AiModelKind::OpenAiCompatible, "gpt-summary-1"),
+                test_model("sum-2", AiModelKind::OpenAiCompatible, "gpt-summary-2"),
+            ],
+            ..summary_config()
+        };
+        let backend = FakeBackend::failure(AiCallError::HttpStatus(500));
+        let bytes = summary_body(
+            Some("meeting"),
+            Some("SECRET-MEETING-LANG"),
+            Some("秘密会议标题"),
+            json!([{
+                "sender": "@secret:example.org",
+                "timestamp": 1767000000000i64,
+                "body": "机密会议转写正文"
+            }]),
+        );
+
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::BAD_GATEWAY,
+            "M_UNKNOWN",
+            "All AI summary models failed",
+        );
+
+        let calls = backend.calls();
+        let provider_ids: Vec<&str> = calls.iter().map(|call| call.provider_id.as_str()).collect();
+        assert_eq!(provider_ids, vec!["sum-1", "sum-2"]);
+        for sensitive in [
+            "机密会议转写正文",
+            "秘密会议标题",
+            "SECRET-MEETING-LANG",
+            "@secret:example.org",
+            "sk-test-secret",
+            "127.0.0.1",
+            "gpt-summary-1",
+            "gpt-summary-2",
+            "sum-1",
+            "sum-2",
+        ] {
+            assert!(
+                !response.raw_body.contains(sensitive),
+                "错误响应泄露了 {sensitive}: {}",
+                response.raw_body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn summarize_room_and_meeting_truncate_over_budget() {
+        let oldest = marked_segment_body("OLDEST-MARKER-");
+        let middle = marked_segment_body("MIDDLE-MARKER-");
+        let latest = marked_segment_body("LATEST-MARKER-");
+        let segments = json!([
+            {"body": oldest},
+            {"body": middle},
+            {"body": latest},
+        ]);
+
+        for (mode, reply) in [
+            ("room", summary_success_json()),
+            ("meeting", meeting_success_json()),
+        ] {
+            let cfg = summary_config();
+            let backend = FakeBackend::success(&reply);
+            let bytes = summary_body(Some(mode), None, None, segments.clone());
+
+            let response =
+                read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+            assert_eq!(response.status, StatusCode::OK, "mode={mode}");
+            assert_eq!(response.json["truncated"].as_bool(), Some(true), "mode={mode}");
+
+            let calls = backend.calls();
+            let user = summary_user_text(&calls[0]);
+            assert!(!user.contains("OLDEST-MARKER-"), "mode={mode}");
+            assert!(user.contains("MIDDLE-MARKER-"), "mode={mode}");
+            assert!(user.contains("LATEST-MARKER-"), "mode={mode}");
+            assert!(
+                user.find("MIDDLE-MARKER-").unwrap() < user.find("LATEST-MARKER-").unwrap(),
+                "mode={mode}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn summarize_mode_validation_and_hard_limits_apply_to_room_and_meeting() {
+        let cfg = summary_config();
+        let backend = FakeBackend::success(&meeting_success_json());
+        let too_long_title = "标".repeat(AI_SUMMARY_MAX_TITLE_CHARS + 1);
+        let too_long_body = marked_segment_body("x") + "x";
+
+        // 非法 mode 的 400 必须优先于 413 硬限制
+        let bytes = summary_body(
+            Some("channel"),
+            None,
+            Some(&too_long_title),
+            json!([{"body": too_long_body}]),
+        );
+        let response = read_response(handle_summarize_bytes(&cfg, &bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::BAD_REQUEST,
+            "M_INVALID_PARAM",
+            "mode must be \"thread\", \"room\", or \"meeting\"",
+        );
+
+        // room / meeting 复用同一套 413 硬限制
+        let room_bytes = summary_body(
+            Some("room"),
+            None,
+            Some(&too_long_title),
+            default_summary_segments(),
+        );
+        let response =
+            read_response(handle_summarize_bytes(&cfg, &room_bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "M_TOO_LARGE",
+            "title exceeds maximum length",
+        );
+
+        let meeting_bytes = summary_body(
+            Some("meeting"),
+            None,
+            None,
+            json!([{"body": too_long_body}]),
+        );
+        let response =
+            read_response(handle_summarize_bytes(&cfg, &meeting_bytes, &backend).await).await;
+        assert_error(
+            &response,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "M_TOO_LARGE",
+            "segment body exceeds maximum length",
+        );
         assert_eq!(backend.calls().len(), 0);
     }
 }

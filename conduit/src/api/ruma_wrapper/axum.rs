@@ -24,7 +24,7 @@ use ruma::{
             AccessToken, AccessTokenOptional, AppserviceToken, AppserviceTokenOptional, AuthScheme,
             NoAccessToken, NoAuthentication,
         },
-        error::{ErrorKind, UnknownTokenErrorData},
+        error::{DeserializationError, ErrorKind, FromHttpRequestError, UnknownTokenErrorData},
         federation::authentication::ServerSignatures,
     },
 };
@@ -38,6 +38,62 @@ use crate::{
     service::appservice::RegistrationInfo,
     services,
 };
+
+/// 构造用于调试日志的安全请求摘要。
+///
+/// 只包含方法、路径（不含查询参数，避免 `access_token` 等泄漏）、请求体长度以及
+/// `content-type`；不包含请求体、搜索词/消息内容或任何可能携带凭据的 header
+/// （如 Authorization、Cookie、X-Matrix）。路径与长度足以定位问题且不破坏其它路由诊断。
+fn request_debug_summary(
+    method: &http::Method,
+    uri: &http::Uri,
+    headers: &http::HeaderMap,
+    body_len: usize,
+) -> String {
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("-");
+    format!(
+        "{method} {} body_len={body_len} content_type={content_type}",
+        uri.path()
+    )
+}
+
+/// 生成安全的请求反序列化错误摘要。
+///
+/// 只记录错误类别、行号、列号或固定标签，不记录 `serde_json::Error` /
+/// `serde` 的 `Display` 文本，因为其中可能包含请求体里的搜索词、消息内容
+/// 或查询参数原始值。
+fn safe_request_deserialization_summary(err: &FromHttpRequestError) -> String {
+    match err {
+        FromHttpRequestError::MethodMismatch { expected, received } => {
+            format!("method_mismatch expected={expected} received={received}")
+        }
+        FromHttpRequestError::Deserialization(DeserializationError::Json(err)) => format!(
+            "json category={:?} line={} column={}",
+            err.classify(),
+            err.line(),
+            err.column()
+        ),
+        FromHttpRequestError::Deserialization(DeserializationError::Utf8(err)) => format!(
+            "utf8 valid_up_to={} error_len={:?}",
+            err.valid_up_to(),
+            err.error_len()
+        ),
+        FromHttpRequestError::Deserialization(DeserializationError::Query(_)) => {
+            "query_deserialization".to_owned()
+        }
+        FromHttpRequestError::Deserialization(DeserializationError::Ident(_)) => {
+            "identifier_deserialization".to_owned()
+        }
+        FromHttpRequestError::Deserialization(DeserializationError::Header(_)) => {
+            "header_deserialization".to_owned()
+        }
+        FromHttpRequestError::Deserialization(_) => "deserialization_other".to_owned(),
+        _ => "request_error_other".to_owned(),
+    }
+}
 
 async fn into_checked_parts(
     req: Request<Body>,
@@ -157,7 +213,9 @@ impl SupportedAuthScheme for ServerSignatures {
         let mut req = Request::builder().uri(parts.uri).method(parts.method);
         *req.headers_mut().unwrap() = parts.headers;
         let req = req.body(body).unwrap();
-        debug!("{:?}", req);
+        let request_summary =
+            request_debug_summary(req.method(), req.uri(), req.headers(), req.body().len());
+        debug!("Received federation HTTP request: {request_summary}");
         match extracted_auth.verify_http_request(
             &req,
             services().globals.server_name(),
@@ -256,8 +314,13 @@ pub fn parse_appservice_identity_query(query: &str) -> Result<ParsedIdentityQuer
         device_id: Option<String>,
     }
 
-    let query_params: QueryParams = serde_html_form::from_str(query).map_err(|e| {
-        error!(%query, "Failed to deserialize query parameters: {}", e);
+    let query_params: QueryParams = serde_html_form::from_str(query).map_err(|_| {
+        // 不记录原始查询串或 serde 错误文本，避免 access_token / device_id 等
+        // 原始值进入日志；只记录长度与固定类别。
+        error!(
+            query_len = query.len(),
+            "Failed to deserialize query parameters (query_deserialization)"
+        );
         Error::BadRequest(ErrorKind::Unknown, "Failed to read query parameters")
     })?;
 
@@ -584,7 +647,7 @@ where
                 "Failed to authenticate request",
             ));
         };
-        let (parts, path_params, body, json_body, sender) =
+        let (parts, path_params, mut body, json_body, sender) =
             <T::Authentication as SupportedAuthScheme>::process_auth(req, authentication).await?;
         let Some(sender) = sender else {
             error!(
@@ -596,12 +659,51 @@ where
             ));
         };
 
+        // 搜索端点的 filter 含扩展字段；在通用反序列化前先做严格校验，
+        // 使非法过滤器统一返回 400 M_INVALID_PARAM 而不是 M_BAD_JSON。
+        if matches!(
+            parts.uri.path(),
+            "/_matrix/client/v3/search" | "/_matrix/client/r0/search"
+        ) {
+            if let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                crate::api::client_server::validate_search_filter_request_json(&body_json)?;
+
+                // canonical JSON 解析失败（例如请求体含浮点数）时，handler 会回退到
+                // typed filter，扩展字段会被静默忽略。若请求携带过滤器，明确拒绝而
+                // 不是返回一个过滤条件不完整的 200 响应。
+                if json_body.is_none()
+                    && crate::api::client_server::search_request_has_filter(&body_json)
+                {
+                    return Err(Error::BadRequest(
+                        ErrorKind::InvalidParam,
+                        "Search request body must be canonical JSON when a filter is provided.",
+                    ));
+                }
+
+                // Ruma typed 反序列化不接受过滤器中 `Vec` 字段的显式 null；
+                // 按“null 视为未提供”的策略在反序列化前移除这些 null 字段。
+                if crate::api::client_server::normalize_search_request_json_for_deserialization(
+                    &mut body_json,
+                ) {
+                    body = Bytes::from(serde_json::to_vec(&body_json).map_err(|_| {
+                        Error::BadRequest(
+                            ErrorKind::InvalidParam,
+                            "Failed to normalize search filter JSON.",
+                        )
+                    })?);
+                }
+            }
+        }
+
+        let request_summary =
+            request_debug_summary(&parts.method, &parts.uri, &parts.headers, body.len());
+
         let mut http_request = Request::builder().uri(parts.uri).method(parts.method);
         *http_request.headers_mut().unwrap() = parts.headers;
 
         let http_request = http_request.body(body.as_ref()).unwrap();
 
-        debug!("{:?}", http_request);
+        debug!("Received HTTP request: {request_summary}");
 
         let body = T::try_from_http_request(
             http_request,
@@ -612,8 +714,10 @@ where
                 .collect::<Vec<_>>(),
         )
         .map_err(|e| {
-            warn!("try_from_http_request failed: {:?}", e);
-            debug!("JSON body: {:?}", json_body);
+            // 只记录安全摘要与请求摘要，不记录 JSON body / Authorization /
+            // serde 错误原文，避免搜索词、消息体或凭据进入日志。
+            let error_summary = safe_request_deserialization_summary(&e);
+            warn!("try_from_http_request failed: {error_summary} ({request_summary})");
             Error::BadRequest(ErrorKind::BadJson, "Failed to deserialize request.")
         })?;
 
@@ -738,5 +842,308 @@ mod tests {
                 "unexpected error for {query}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn safe_request_deserialization_summary_omits_raw_values() {
+        use ruma::api::client::search::search_events;
+
+        let sentinel = "safe-log-sentinel-secret";
+        let body = format!(
+            r#"{{"search_categories":{{"room_events":{{"search_term":"needle","include_state":"{sentinel}"}}}}}}"#
+        );
+        let http_request = Request::builder()
+            .method(http::Method::POST)
+            .uri("/_matrix/client/v3/search")
+            .body(body.as_bytes())
+            .unwrap();
+        let err = search_events::v3::Request::try_from_http_request(http_request, &[])
+            .expect_err("malformed request should fail");
+        assert!(
+            err.to_string().contains(sentinel),
+            "测试前提：FromHttpRequestError Display 应包含原始值: {err}"
+        );
+        let summary = safe_request_deserialization_summary(&err);
+        assert!(
+            !summary.contains(sentinel),
+            "安全摘要不应包含原始值: {summary}"
+        );
+        assert!(
+            summary.contains("category="),
+            "安全摘要应包含错误类别: {summary}"
+        );
+        assert!(summary.contains("line=") && summary.contains("column="));
+    }
+}
+
+
+#[cfg(all(test, feature = "sqlite"))]
+mod request_log_redaction_tests {
+    use std::sync::{Arc, Mutex};
+
+    use ruma::{api::client::search::search_events, device_id, user_id};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = BufferWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn search_route_logs_do_not_expose_search_term_body_or_authorization() {
+        crate::test_utils::ensure_test_services().await;
+
+        let user = user_id!("@axum-log-redaction-user:example.org");
+        if !services().users.exists(user).unwrap() {
+            services().users.create(user, None).unwrap();
+        }
+        let device = device_id!("AXUMLOGREDACT");
+        let access_token = "axum-log-secret-access-token";
+        services()
+            .users
+            .create_device(user, device, access_token, None)
+            .unwrap();
+
+        let search_term = "route-log-secret-search-term";
+        let request_body = serde_json::json!({
+            "search_categories": {
+                "room_events": {
+                    "search_term": format!("{search_term} route-log-secret-body-marker"),
+                    "filter": {
+                        "rooms": ["!axum-log-room:example.org"],
+                        "limit": 5
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/_matrix/client/v3/search?access_token=query-log-secret-token")
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {access_token}"),
+            )
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request_body))
+            .unwrap();
+
+        let buffer = BufferWriter(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let app = axum::Router::new().route(
+            "/_matrix/client/v3/search",
+            axum::routing::post(
+                |request: Ruma<search_events::v3::Request>| async move {
+                    let _ = request;
+                    StatusCode::OK
+                },
+            ),
+        );
+        let response = app.oneshot(req).await.expect("路由请求应完成");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("/_matrix/client/v3/search"),
+            "调试日志应保留可诊断的请求路径: {output}"
+        );
+        assert!(
+            !output.contains(search_term),
+            "日志不应包含搜索词: {output}"
+        );
+        assert!(
+            !output.contains("route-log-secret-body-marker"),
+            "日志不应包含请求体内容: {output}"
+        );
+        assert!(
+            !output.contains(access_token),
+            "日志不应包含 Authorization 中的 access token: {output}"
+        );
+        assert!(
+            !output.contains("query-log-secret-token"),
+            "日志不应包含查询串中的 access token: {output}"
+        );
+        assert!(
+            !output.to_ascii_lowercase().contains("authorization"),
+            "日志不应打印 Authorization 头: {output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_route_rejects_invalid_filter_with_invalid_param() {
+        crate::test_utils::ensure_test_services().await;
+
+        let user = user_id!("@axum-filter-invalid-user:example.org");
+        if !services().users.exists(user).unwrap() {
+            services().users.create(user, None).unwrap();
+        }
+        let device = device_id!("AXUMFILTERINVALID");
+        let access_token = "axum-filter-invalid-access-token";
+        services()
+            .users
+            .create_device(user, device, access_token, None)
+            .unwrap();
+
+        let request_body = serde_json::json!({
+            "search_categories": {
+                "room_events": {
+                    "search_term": "needle",
+                    "filter": {
+                        "types": "m.room.message"
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/_matrix/client/v3/search")
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {access_token}"),
+            )
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request_body))
+            .unwrap();
+
+        let app = axum::Router::new().route(
+            "/_matrix/client/v3/search",
+            axum::routing::post(
+                |request: Ruma<search_events::v3::Request>| async move {
+                    let _ = request;
+                    StatusCode::OK
+                },
+            ),
+        );
+        let response = app.oneshot(req).await.expect("路由请求应完成");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errcode"], "M_INVALID_PARAM");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("types")),
+            "错误文案应指出非法过滤器字段: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_route_logs_do_not_expose_malformed_body_values() {
+        crate::test_utils::ensure_test_services().await;
+
+        let user = user_id!("@axum-malformed-log-user:example.org");
+        if !services().users.exists(user).unwrap() {
+            services().users.create(user, None).unwrap();
+        }
+        let device = device_id!("AXUMMALFORMED");
+        let access_token = "axum-malformed-log-access-token";
+        services()
+            .users
+            .create_device(user, device, access_token, None)
+            .unwrap();
+
+        let sentinel = "malformed-body-sentinel-secret";
+        let request_body = format!(
+            r#"{{"search_categories":{{"room_events":{{"search_term":"needle","include_state":"{sentinel}"}}}}}}"#
+        );
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/_matrix/client/v3/search")
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {access_token}"),
+            )
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request_body))
+            .unwrap();
+
+        let buffer = BufferWriter(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let app = axum::Router::new().route(
+            "/_matrix/client/v3/search",
+            axum::routing::post(
+                |request: Ruma<search_events::v3::Request>| async move {
+                    let _ = request;
+                    StatusCode::OK
+                },
+            ),
+        );
+        let response = app.oneshot(req).await.expect("路由请求应完成");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("try_from_http_request failed"),
+            "应捕获反序列化失败日志: {output}"
+        );
+        assert!(
+            output.contains("json category="),
+            "日志应包含安全错误类别摘要: {output}"
+        );
+        assert!(
+            !output.contains(sentinel),
+            "日志不应包含畸形请求体中的原始字符串: {output}"
+        );
+    }
+
+    #[test]
+    fn identity_query_deserialization_log_does_not_expose_raw_values() {
+        let sentinel = "identity-query-sentinel-secret";
+        let query = format!("user_id=first&user_id={sentinel}");
+
+        let buffer = BufferWriter(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let result = parse_appservice_identity_query(&query);
+        assert!(result.is_err(), "重复 user_id 查询参数应触发反序列化失败");
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("query_deserialization"),
+            "日志应包含固定错误类别: {output}"
+        );
+        assert!(
+            !output.contains(sentinel),
+            "日志不应包含畸形查询参数中的原始字符串: {output}"
+        );
     }
 }

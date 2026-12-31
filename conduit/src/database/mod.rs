@@ -141,6 +141,9 @@ pub struct KeyValueDatabase {
 
     pub(super) userroomid_notificationcount: Arc<dyn KvTree>, // NotifyCount = u64
     pub(super) userroomid_highlightcount: Arc<dyn KvTree>,    // HighlightCount = u64
+    // 线程级未读计数：UserId + 0xff + RoomId + 0xff + ThreadRootEventId = u64
+    pub(super) userroomidthread_notificationcount: Arc<dyn KvTree>,
+    pub(super) userroomidthread_highlightcount: Arc<dyn KvTree>,
     pub(super) roomuserid_lastnotificationread: Arc<dyn KvTree>, // LastNotificationRead = u64
 
     /// Remember the current state hash of a room.
@@ -363,6 +366,10 @@ impl KeyValueDatabase {
 
             userroomid_notificationcount: builder.open_tree("userroomid_notificationcount")?,
             userroomid_highlightcount: builder.open_tree("userroomid_highlightcount")?,
+            userroomidthread_notificationcount: builder
+                .open_tree("userroomidthread_notificationcount")?,
+            userroomidthread_highlightcount: builder
+                .open_tree("userroomidthread_highlightcount")?,
             roomuserid_lastnotificationread: builder.open_tree("userroomid_highlightcount")?,
 
             statekey_shortstatekey: builder.open_tree("statekey_shortstatekey")?,

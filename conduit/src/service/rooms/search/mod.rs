@@ -10,17 +10,17 @@ pub struct Service {
 }
 
 impl Service {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, message_body))]
     pub fn index_pdu(&self, shortroomid: u64, pdu_id: &[u8], message_body: &str) -> Result<()> {
         self.db.index_pdu(shortroomid, pdu_id, message_body)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, message_body))]
     pub fn deindex_pdu(&self, shortroomid: u64, pdu_id: &[u8], message_body: &str) -> Result<()> {
         self.db.deindex_pdu(shortroomid, pdu_id, message_body)
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, search_string))]
     pub fn search_pdus<'a>(
         &'a self,
         room_id: &RoomId,

@@ -64,6 +64,10 @@ pub struct IncompleteAiConfig {
     /// OCR 视觉模型列表
     #[serde(default)]
     pub ocr_models: Vec<AiModelConfig>,
+    /// 线程摘要模型列表（在 `[global.ai]` 下以 `[[global.ai.summary_models]]` 配置）。
+    /// 按配置顺序回退，与翻译/OCR 模型列表相互独立；旧配置缺省为空。
+    #[serde(default)]
+    pub summary_models: Vec<AiModelConfig>,
 }
 
 impl Default for IncompleteAiConfig {
@@ -75,6 +79,7 @@ impl Default for IncompleteAiConfig {
             max_image_bytes: default_ai_max_image_bytes(),
             translation_models: Vec::new(),
             ocr_models: Vec::new(),
+            summary_models: Vec::new(),
         }
     }
 }
@@ -94,6 +99,8 @@ pub struct AiConfig {
     pub translation_models: Vec<AiModelConfig>,
     /// OCR 视觉模型列表
     pub ocr_models: Vec<AiModelConfig>,
+    /// 线程摘要模型列表（与翻译/OCR 模型相互独立）
+    pub summary_models: Vec<AiModelConfig>,
 }
 
 impl Default for AiConfig {
@@ -105,6 +112,7 @@ impl Default for AiConfig {
             max_image_bytes: default_ai_max_image_bytes(),
             translation_models: Vec::new(),
             ocr_models: Vec::new(),
+            summary_models: Vec::new(),
         }
     }
 }
@@ -118,6 +126,7 @@ impl From<IncompleteAiConfig> for AiConfig {
             max_image_bytes,
             translation_models,
             ocr_models,
+            summary_models,
         } = value;
 
         Self {
@@ -127,6 +136,7 @@ impl From<IncompleteAiConfig> for AiConfig {
             max_image_bytes,
             translation_models,
             ocr_models,
+            summary_models,
         }
     }
 }
@@ -145,6 +155,16 @@ impl AiConfig {
         self.ocr_models
             .iter()
             .filter(|model| model.kind == AiModelKind::OpenAiCompatibleVision)
+            .collect()
+    }
+
+    /// 返回可用于线程摘要的模型（仅保留 `openai_compatible` 类型）
+    ///
+    /// 摘要模型与翻译/OCR 模型列表分开配置，彼此不会互相回退。
+    pub fn summary_models(&self) -> Vec<&AiModelConfig> {
+        self.summary_models
+            .iter()
+            .filter(|model| model.kind == AiModelKind::OpenAiCompatible)
             .collect()
     }
 }
@@ -182,13 +202,14 @@ impl fmt::Display for AiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "enabled={}, context_messages={}, max_context_chars={}, max_image_bytes={}, translation_models=[{}], ocr_models=[{}]",
+            "enabled={}, context_messages={}, max_context_chars={}, max_image_bytes={}, translation_models=[{}], ocr_models=[{}], summary_models=[{}]",
             self.enabled,
             self.context_messages,
             self.max_context_chars,
             self.max_image_bytes,
             format_models(&self.translation_models),
             format_models(&self.ocr_models),
+            format_models(&self.summary_models),
         )
     }
 }
@@ -259,6 +280,14 @@ base_url = "https://vision.example.com/v1"
 model = "qwen2-vl"
 api_key = "sk-secret-test-ocr"
 timeout_secs = 45
+
+[[global.ai.summary_models]]
+id = "summary-primary"
+kind = "openai_compatible"
+base_url = "https://summary.example.com/v1"
+model = "gpt-4o-mini-summary"
+api_key = "sk-secret-test-summary"
+timeout_secs = 30
 "#;
 
     #[test]
@@ -306,6 +335,18 @@ timeout_secs = 45
         assert_eq!(ocr.model, "qwen2-vl");
         assert_eq!(ocr.api_key, "sk-secret-test-ocr");
         assert_eq!(ocr.timeout_secs, 45);
+
+        assert_eq!(ai.summary_models.len(), 1);
+        let summary = &ai.summary_models[0];
+        assert_eq!(summary.id, "summary-primary");
+        assert_eq!(summary.kind, AiModelKind::OpenAiCompatible);
+        assert_eq!(
+            summary.base_url,
+            Url::from_str("https://summary.example.com/v1").unwrap()
+        );
+        assert_eq!(summary.model, "gpt-4o-mini-summary");
+        assert_eq!(summary.api_key, "sk-secret-test-summary");
+        assert_eq!(summary.timeout_secs, 30);
     }
 
     #[test]
@@ -334,6 +375,7 @@ model = "gpt-4o-mini"
         assert_eq!(model.timeout_secs, 60);
         assert_eq!(model.api_key, "");
         assert!(ai.ocr_models.is_empty());
+        assert!(ai.summary_models.is_empty(), "旧配置缺少 summary_models 时应默认为空");
     }
 
     #[test]
@@ -364,6 +406,7 @@ server_name = "example.org"
         assert_eq!(wrapper.ai.max_image_bytes, 8_000_000);
         assert!(wrapper.ai.translation_models.is_empty());
         assert!(wrapper.ai.ocr_models.is_empty());
+        assert!(wrapper.ai.summary_models.is_empty());
     }
 
     #[test]
@@ -375,6 +418,7 @@ server_name = "example.org"
         assert_eq!(incomplete.max_image_bytes, 8_000_000);
         assert!(incomplete.translation_models.is_empty());
         assert!(incomplete.ocr_models.is_empty());
+        assert!(incomplete.summary_models.is_empty());
 
         let complete = AiConfig::default();
         assert!(!complete.enabled);
@@ -383,6 +427,7 @@ server_name = "example.org"
         assert_eq!(complete.max_image_bytes, 8_000_000);
         assert!(complete.translation_models.is_empty());
         assert!(complete.ocr_models.is_empty());
+        assert!(complete.summary_models.is_empty());
     }
 
     #[test]
@@ -408,6 +453,13 @@ id = "ocr-vl"
 kind = "openai_compatible_vision"
 base_url = "https://vision.example.com/v1"
 model = "qwen2-vl"
+
+[[global.ai.summary_models]]
+id = "sum-1"
+kind = "openai_compatible"
+base_url = "https://summary.example.com/v1"
+model = "gpt-4o-mini"
+api_key = "sk-secret-test-summary-display"
 "#,
         );
 
@@ -430,6 +482,10 @@ model = "qwen2-vl"
         assert!(rendered.contains("base_url=https://vision.example.com/v1"));
         assert!(rendered.contains("model=qwen2-vl"));
         assert!(rendered.contains("timeout_secs=60"));
+        assert!(rendered.contains("summary_models=["));
+        assert!(rendered.contains("id=sum-1"));
+        assert!(rendered.contains("model=gpt-4o-mini"));
+        assert!(!rendered.contains("sk-secret-test-summary-display"));
     }
 
     #[test]
@@ -462,6 +518,18 @@ id = "ocr-wrong-kind"
 kind = "openai_compatible"
 base_url = "https://api.example.com/v1"
 model = "gpt-4o-mini"
+
+[[global.ai.summary_models]]
+id = "summary-ok"
+kind = "openai_compatible"
+base_url = "https://summary.example.com/v1"
+model = "gpt-4o-mini-summary"
+
+[[global.ai.summary_models]]
+id = "summary-wrong-kind"
+kind = "openai_compatible_vision"
+base_url = "https://vision.example.com/v1"
+model = "qwen2-vl"
 "#,
         );
 
@@ -473,9 +541,19 @@ model = "gpt-4o-mini"
         assert_eq!(ocr.len(), 1);
         assert_eq!(ocr[0].id, "ocr-ok");
 
+        let summaries = ai.summary_models();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "summary-ok");
+
         // 原始列表仍然保留全部条目，过滤只发生在访问方法中
         assert_eq!(ai.translation_models.len(), 2);
         assert_eq!(ai.ocr_models.len(), 2);
+        assert_eq!(ai.summary_models.len(), 2);
+
+        // 各功能模型列表彼此独立，不会跨列表回退
+        assert!(ai.translation_models().iter().all(|m| m.id != "summary-ok"));
+        assert!(ai.ocr_models().iter().all(|m| m.id != "summary-ok"));
+        assert!(summaries.iter().all(|m| m.id != "chat-ok" && m.id != "ocr-ok"));
     }
 
     #[test]

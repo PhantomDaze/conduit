@@ -1,13 +1,16 @@
 use crate::{
     Error, PduEvent, Result, Ruma, RumaResponse,
     api::UserOrAppserviceInfo,
-    service::{pdu::EventHash, rooms::timeline::PduCount},
+    service::{
+        pdu::EventHash,
+        rooms::{timeline::PduCount, user::ThreadNotificationCounts},
+    },
     services, utils,
 };
 
 use http::StatusCode;
 use ruma::{
-    DeviceId, EventId, JsOption, OwnedDeviceId, OwnedUserId, RoomId, UInt, UserId,
+    DeviceId, EventId, JsOption, OwnedDeviceId, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
     api::{
         client::{
             filter::{FilterDefinition, LazyLoadOptions},
@@ -226,6 +229,7 @@ async fn sync_helper(
         } => (true, redundant),
         _ => (false, false),
     };
+    let unread_thread_notifications = filter.room.timeline.unread_thread_notifications;
 
     let full_state = body.full_state;
 
@@ -267,6 +271,7 @@ async fn sync_helper(
             next_batchcount,
             lazy_load_enabled,
             lazy_load_send_redundant,
+            unread_thread_notifications,
             full_state,
             &mut device_list_updates,
             &mut left_encrypted_users,
@@ -680,6 +685,7 @@ async fn load_joined_room(
     next_batchcount: PduCount,
     lazy_load_enabled: bool,
     lazy_load_send_redundant: bool,
+    include_unread_thread_notifications: bool,
     full_state: bool,
     device_list_updates: &mut HashSet<OwnedUserId>,
     left_encrypted_users: &mut HashSet<OwnedUserId>,
@@ -1114,30 +1120,37 @@ async fn load_joined_room(
             .filter_map(|r| r.ok()),
     );
 
-    let notification_count = if send_notification_counts {
-        Some(
+    let (unread_notifications, unread_thread_notifications) = if send_notification_counts {
+        let total_notification_count = services()
+            .rooms
+            .user
+            .notification_count(sender_user, room_id)?;
+        let total_highlight_count = services()
+            .rooms
+            .user
+            .highlight_count(sender_user, room_id)?;
+        let thread_counts = if include_unread_thread_notifications {
             services()
                 .rooms
                 .user
-                .notification_count(sender_user, room_id)?
-                .try_into()
-                .expect("notification count can't go that high"),
+                .thread_notification_counts(sender_user, room_id)?
+        } else {
+            BTreeMap::new()
+        };
+        build_unread_notification_counts(
+            total_notification_count,
+            total_highlight_count,
+            thread_counts,
+            include_unread_thread_notifications,
         )
     } else {
-        None
-    };
-
-    let highlight_count = if send_notification_counts {
-        Some(
-            services()
-                .rooms
-                .user
-                .highlight_count(sender_user, room_id)?
-                .try_into()
-                .expect("highlight count can't go that high"),
+        (
+            UnreadNotificationsCount {
+                highlight_count: None,
+                notification_count: None,
+            },
+            BTreeMap::new(),
         )
-    } else {
-        None
     };
 
     let prev_batch = timeline_pdus
@@ -1208,10 +1221,7 @@ async fn load_joined_room(
             joined_member_count: joined_member_count.map(|n| (n as u32).into()),
             invited_member_count: invited_member_count.map(|n| (n as u32).into()),
         },
-        unread_notifications: UnreadNotificationsCount {
-            highlight_count,
-            notification_count,
-        },
+        unread_notifications,
         timeline: Timeline {
             limited: limited || joined_since_last_sync,
             prev_batch,
@@ -1224,8 +1234,91 @@ async fn load_joined_room(
                 .collect(),
         }),
         ephemeral: Ephemeral { events: edus },
-        unread_thread_notifications: BTreeMap::new(),
+        unread_thread_notifications,
     })
+}
+
+/// 按 sync 过滤器构造房间/线程未读计数。
+///
+/// - 未请求 `unread_thread_notifications`：返回整个房间的总计数，线程 map 为空；
+/// - 请求时：房间 `unread_notifications` 仅表示主时间线未读（总计数减去各线程未读），
+///   `unread_thread_notifications` 返回各非零线程计数。
+fn build_unread_notification_counts(
+    total_notification_count: u64,
+    total_highlight_count: u64,
+    thread_counts: BTreeMap<OwnedEventId, ThreadNotificationCounts>,
+    include_threads: bool,
+) -> (
+    UnreadNotificationsCount,
+    BTreeMap<OwnedEventId, UnreadNotificationsCount>,
+) {
+    if !include_threads {
+        return (
+            UnreadNotificationsCount {
+                highlight_count: Some(
+                    total_highlight_count
+                        .try_into()
+                        .expect("highlight count can't go that high"),
+                ),
+                notification_count: Some(
+                    total_notification_count
+                        .try_into()
+                        .expect("notification count can't go that high"),
+                ),
+            },
+            BTreeMap::new(),
+        );
+    }
+
+    let thread_notification_sum: u64 = thread_counts
+        .values()
+        .map(|counts| counts.notification_count)
+        .sum();
+    let thread_highlight_sum: u64 = thread_counts
+        .values()
+        .map(|counts| counts.highlight_count)
+        .sum();
+
+    let main_notifications = UnreadNotificationsCount {
+        highlight_count: Some(
+            total_highlight_count
+                .saturating_sub(thread_highlight_sum)
+                .try_into()
+                .expect("highlight count can't go that high"),
+        ),
+        notification_count: Some(
+            total_notification_count
+                .saturating_sub(thread_notification_sum)
+                .try_into()
+                .expect("notification count can't go that high"),
+        ),
+    };
+
+    let thread_notifications = thread_counts
+        .into_iter()
+        .filter(|(_, counts)| counts.notification_count > 0 || counts.highlight_count > 0)
+        .map(|(thread_id, counts)| {
+            (
+                thread_id,
+                UnreadNotificationsCount {
+                    highlight_count: Some(
+                        counts
+                            .highlight_count
+                            .try_into()
+                            .expect("highlight count can't go that high"),
+                    ),
+                    notification_count: Some(
+                        counts
+                            .notification_count
+                            .try_into()
+                            .expect("notification count can't go that high"),
+                    ),
+                },
+            )
+        })
+        .collect();
+
+    (main_notifications, thread_notifications)
 }
 
 fn load_timeline(
@@ -1879,4 +1972,99 @@ pub async fn sync_events_v5_route(
             },
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ruma::event_id;
+
+    fn counts(notification_count: u64, highlight_count: u64) -> ThreadNotificationCounts {
+        ThreadNotificationCounts {
+            notification_count,
+            highlight_count,
+        }
+    }
+
+    #[test]
+    fn unread_thread_notifications_split_main_and_threads_for_sync() {
+        let thread1 = event_id!("$thread1:example.org").to_owned();
+        let thread2 = event_id!("$thread2:example.org").to_owned();
+        let thread3 = event_id!("$thread3:example.org").to_owned();
+
+        let mut thread_counts = BTreeMap::new();
+        thread_counts.insert(thread1.clone(), counts(3, 1));
+        thread_counts.insert(thread2.clone(), counts(2, 0));
+        thread_counts.insert(thread3.clone(), counts(0, 0));
+
+        let (unread, threads) =
+            build_unread_notification_counts(10, 4, thread_counts, true);
+
+        assert_eq!(unread.notification_count, Some(UInt::from(5_u32)));
+        assert_eq!(unread.highlight_count, Some(UInt::from(3_u32)));
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[&thread1].notification_count, Some(UInt::from(3_u32)));
+        assert_eq!(threads[&thread1].highlight_count, Some(UInt::from(1_u32)));
+        assert_eq!(threads[&thread2].notification_count, Some(UInt::from(2_u32)));
+        assert_eq!(threads[&thread2].highlight_count, Some(UInt::from(0_u32)));
+        assert!(!threads.contains_key(&thread3));
+
+        let mut joined = JoinedRoom::default();
+        joined.unread_notifications = unread;
+        joined.unread_thread_notifications = threads;
+        let value = serde_json::to_value(&joined).unwrap();
+        assert_eq!(
+            value["unread_notifications"],
+            serde_json::json!({ "highlight_count": 3, "notification_count": 5 })
+        );
+        assert_eq!(
+            value["unread_thread_notifications"],
+            serde_json::json!({
+                "$thread1:example.org": { "highlight_count": 1, "notification_count": 3 },
+                "$thread2:example.org": { "highlight_count": 0, "notification_count": 2 },
+            })
+        );
+    }
+
+    #[test]
+    fn unread_thread_notifications_omitted_when_filter_disabled_or_all_read() {
+        let mut thread_counts = BTreeMap::new();
+        thread_counts.insert(event_id!("$thread1:example.org").to_owned(), counts(3, 1));
+
+        let (unread, threads) =
+            build_unread_notification_counts(10, 4, thread_counts, false);
+        assert_eq!(unread.notification_count, Some(UInt::from(10_u32)));
+        assert_eq!(unread.highlight_count, Some(UInt::from(4_u32)));
+        assert!(threads.is_empty());
+
+        let (unread, threads) =
+            build_unread_notification_counts(0, 0, BTreeMap::new(), true);
+        assert_eq!(unread.notification_count, Some(UInt::from(0_u32)));
+        assert_eq!(unread.highlight_count, Some(UInt::from(0_u32)));
+        assert!(threads.is_empty());
+
+        let mut joined = JoinedRoom::default();
+        joined.unread_notifications = unread;
+        joined.unread_thread_notifications = threads;
+        let value = serde_json::to_value(&joined).unwrap();
+        assert_eq!(
+            value["unread_notifications"],
+            serde_json::json!({ "highlight_count": 0, "notification_count": 0 })
+        );
+        assert!(value.get("unread_thread_notifications").is_none());
+    }
+
+    #[test]
+    fn main_unread_count_never_underflows_against_thread_sum() {
+        let mut thread_counts = BTreeMap::new();
+        thread_counts.insert(
+            event_id!("$thread1:example.org").to_owned(),
+            counts(5, 2),
+        );
+        let (unread, threads) =
+            build_unread_notification_counts(2, 1, thread_counts, true);
+        assert_eq!(unread.notification_count, Some(UInt::from(0_u32)));
+        assert_eq!(unread.highlight_count, Some(UInt::from(0_u32)));
+        assert_eq!(threads.len(), 1);
+    }
 }

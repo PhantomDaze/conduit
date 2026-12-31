@@ -31,3 +31,38 @@ pub fn services() -> &'static Services {
         .unwrap()
         .expect("SERVICES should be initialized when this is called")
 }
+
+/// 测试辅助：在当前进程中仅初始化一次真实的临时 SQLite 数据库与全局服务。
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) mod test_utils {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tokio::sync::OnceCell;
+
+    static SERVICES_INIT: OnceCell<()> = OnceCell::const_new();
+    static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) async fn ensure_test_services() {
+        SERVICES_INIT
+            .get_or_init(|| async {
+                let suffix = TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst);
+                let path = std::env::temp_dir().join(format!(
+                    "conduit-unit-tests-{}-{}",
+                    std::process::id(),
+                    suffix
+                ));
+                std::fs::create_dir_all(&path).expect("create test database directory");
+
+                let config: crate::Config = serde_json::from_value(serde_json::json!({
+                    "server_name": "example.org",
+                    "database_backend": "sqlite",
+                    "database_path": path.to_string_lossy(),
+                }))
+                .expect("test config is valid");
+                crate::KeyValueDatabase::load_or_create(config)
+                    .await
+                    .expect("test database initializes");
+            })
+            .await;
+    }
+}

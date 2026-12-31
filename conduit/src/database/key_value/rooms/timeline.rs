@@ -280,24 +280,45 @@ impl service::rooms::timeline::Data for KeyValueDatabase {
     fn increment_notification_counts(
         &self,
         room_id: &RoomId,
+        thread_root: Option<&EventId>,
         notifies: Vec<OwnedUserId>,
         highlights: Vec<OwnedUserId>,
     ) -> Result<()> {
         let mut notifies_batch = Vec::new();
         let mut highlights_batch = Vec::new();
+        let mut thread_notifies_batch = Vec::new();
+        let mut thread_highlights_batch = Vec::new();
+
         for user in notifies {
-            let userroom_id = get_userroom_id_bytes(&user, room_id);
-            notifies_batch.push(userroom_id);
+            notifies_batch.push(get_userroom_id_bytes(&user, room_id));
+            if let Some(thread_root) = thread_root {
+                let mut key = get_userroom_id_bytes(&user, room_id);
+                key.push(0xff);
+                key.extend_from_slice(thread_root.as_bytes());
+                thread_notifies_batch.push(key);
+            }
         }
         for user in highlights {
-            let userroom_id = get_userroom_id_bytes(&user, room_id);
-            highlights_batch.push(userroom_id);
+            highlights_batch.push(get_userroom_id_bytes(&user, room_id));
+            if let Some(thread_root) = thread_root {
+                let mut key = get_userroom_id_bytes(&user, room_id);
+                key.push(0xff);
+                key.extend_from_slice(thread_root.as_bytes());
+                thread_highlights_batch.push(key);
+            }
         }
 
         self.userroomid_notificationcount
             .increment_batch(&mut notifies_batch.into_iter())?;
         self.userroomid_highlightcount
             .increment_batch(&mut highlights_batch.into_iter())?;
+
+        if thread_root.is_some() {
+            self.userroomidthread_notificationcount
+                .increment_batch(&mut thread_notifies_batch.into_iter())?;
+            self.userroomidthread_highlightcount
+                .increment_batch(&mut thread_highlights_batch.into_iter())?;
+        }
         Ok(())
     }
 }
